@@ -1,7 +1,7 @@
 import { MusicPlayerApp } from '@/components/MusicPlayerApp';
 import { MUSIC_LIST_URL, normalizeTracks, type Track } from '@/lib/music';
 
-export const dynamic = 'force-dynamic';
+const isStaticExport = process.env.GITHUB_PAGES === 'true';
 
 async function fetchInitialTracks(): Promise<{
   tracks: Track[];
@@ -12,7 +12,7 @@ async function fetchInitialTracks(): Promise<{
     const timer = setTimeout(() => controller.abort(), 10000);
 
     const res = await fetch(MUSIC_LIST_URL, {
-      cache: 'no-store',
+      ...(isStaticExport ? {} : { cache: 'no-store' as const }),
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     });
@@ -32,7 +32,9 @@ async function fetchInitialTracks(): Promise<{
   } catch {
     return {
       tracks: [],
-      error: 'Unable to reach the music server. Please try again.',
+      error: isStaticExport
+        ? null
+        : 'Unable to reach the music server. Please try again.',
     };
   }
 }

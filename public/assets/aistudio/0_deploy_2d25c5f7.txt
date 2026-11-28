@@ -1,0 +1,58 @@
+﻿2026-11-28T14:14:25.6318104Z Current runner version: '2.338.2'
+2026-11-28T14:14:25.6342979Z ##[group]Runner Image Provisioner
+2026-11-28T14:14:25.6343918Z Hosted Compute Agent
+2026-11-28T14:14:25.6344573Z Version: 20261111.635
+2026-11-28T14:14:25.6345852Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-11-28T14:14:25.6346714Z Build Date: 2026-11-11T01:49:01Z
+2026-11-28T14:14:25.6347551Z Worker ID: {59c5f065-110e-4dc4-a3b9-e806188d58e7}
+2026-11-28T14:14:25.6348338Z Region: westus2
+2026-11-28T14:14:25.6348968Z Cloud: Azure
+2026-11-28T14:14:25.6349654Z ##[endgroup]
+2026-11-28T14:14:25.6351214Z ##[group]Operating System
+2026-11-28T14:14:25.6352029Z Ubuntu
+2026-11-28T14:14:25.6352650Z 26.04.1
+2026-11-28T14:14:25.6353238Z LTS
+2026-11-28T14:14:25.6353881Z ##[endgroup]
+2026-11-28T14:14:25.6354578Z ##[group]Runner Image
+2026-11-28T14:14:25.6355598Z Image: ubuntu-26.04
+2026-11-28T14:14:25.6356270Z Version: 20261122.9.1
+2026-11-28T14:14:25.6357627Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+2026-11-28T14:14:25.6359304Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+2026-11-28T14:14:25.6360375Z ##[endgroup]
+2026-11-28T14:14:25.6361658Z ##[group]GITHUB_TOKEN Permissions
+2026-11-28T14:14:25.6363696Z Contents: read
+2026-11-28T14:14:25.6364414Z Metadata: read
+2026-11-28T14:14:25.6365445Z Pages: write
+2026-11-28T14:14:25.6366154Z ##[endgroup]
+2026-11-28T14:14:25.6368271Z Secret source: Actions
+2026-11-28T14:14:25.6369427Z Cache mode: read
+2026-11-28T14:14:25.6370437Z Prepare workflow directory
+2026-11-28T14:14:25.6715493Z Prepare all required actions
+2026-11-28T14:14:25.6762656Z Getting action download info
+2026-11-28T14:14:25.9802838Z Download action repository 'actions/deploy-pages@v5' (SHA:368f82528645a54fb793d4d04e342629a3f51346)
+2026-11-28T14:14:26.3346716Z Complete job name: deploy
+2026-11-28T14:14:26.4251068Z ##[group]Run actions/deploy-pages@v5
+2026-11-28T14:14:26.4252083Z with:
+2026-11-28T14:14:26.4255854Z   token: ***
+2026-11-28T14:14:26.4256408Z   timeout: 600000
+2026-11-28T14:14:26.4256937Z   error_count: 10
+2026-11-28T14:14:26.4257485Z   reporting_interval: 5000
+2026-11-28T14:14:26.4258079Z   artifact_name: github-pages
+2026-11-28T14:14:26.4258665Z   preview: false
+2026-11-28T14:14:26.4259434Z ##[endgroup]
+2026-11-28T14:14:26.7878773Z (node:2902) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-11-28T14:14:26.7880281Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-11-28T14:14:27.0321819Z Fetching artifact metadata for "github-pages" in this workflow run
+2026-11-28T14:14:27.2869218Z Found 1 artifact(s)
+2026-11-28T14:14:27.2922481Z Creating Pages deployment with payload:
+2026-11-28T14:14:27.2923594Z {
+2026-11-28T14:14:27.2924203Z 	"artifact_id": 15267235129,
+2026-11-28T14:14:27.2925378Z 	"pages_build_version": "7a0f31c6a4833905cab0c899508be984af02b824",
+2026-11-28T14:14:27.2970388Z 	"oidc_token": "***"
+2026-11-28T14:14:27.2971040Z }
+2026-11-28T14:14:27.8609160Z Created deployment for 7a0f31c6a4833905cab0c899508be984af02b824, ID: 7a0f31c6a4833905cab0c899508be984af02b824
+2026-11-28T14:14:32.6459124Z Getting Pages deployment status...
+2026-11-28T14:14:32.8082594Z Reported success!
+2026-11-28T14:14:32.8423908Z Evaluate and set environment url
+2026-11-28T14:14:32.8428341Z Evaluated environment url: https://itztommytam.github.io/musicplayer/
+2026-11-28T14:14:32.8429388Z Cleaning up orphan processes

@@ -1,0 +1,42 @@
+﻿2026-11-28T14:14:23.2843523Z Current runner version: '2.338.2'
+2026-11-28T14:14:23.2868002Z ##[group]Runner Image Provisioner
+2026-11-28T14:14:23.2868959Z Hosted Compute Agent
+2026-11-28T14:14:23.2869511Z Version: 20261111.635
+2026-11-28T14:14:23.2870225Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-11-28T14:14:23.2870950Z Build Date: 2026-11-11T01:49:01Z
+2026-11-28T14:14:23.2871589Z Worker ID: {a193f0af-f1fb-41db-bc78-d078bf76af7d}
+2026-11-28T14:14:23.2872276Z Region: westcentralus
+2026-11-28T14:14:23.2872807Z Cloud: Azure
+2026-11-28T14:14:23.2873320Z ##[endgroup]
+2026-11-28T14:14:23.2874674Z ##[group]Operating System
+2026-11-28T14:14:23.2875494Z Ubuntu
+2026-11-28T14:14:23.2876058Z 26.04.1
+2026-11-28T14:14:23.2876546Z LTS
+2026-11-28T14:14:23.2877044Z ##[endgroup]
+2026-11-28T14:14:23.2877687Z ##[group]Runner Image
+2026-11-28T14:14:23.2878254Z Image: ubuntu-26.04
+2026-11-28T14:14:23.2878783Z Version: 20261122.9.1
+2026-11-28T14:14:23.2879992Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+2026-11-28T14:14:23.2881404Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+2026-11-28T14:14:23.2882351Z ##[endgroup]
+2026-11-28T14:14:23.2883490Z ##[group]GITHUB_TOKEN Permissions
+2026-11-28T14:14:23.2885948Z Contents: read
+2026-11-28T14:14:23.2886537Z Metadata: read
+2026-11-28T14:14:23.2887074Z Pages: write
+2026-11-28T14:14:23.2887613Z ##[endgroup]
+2026-11-28T14:14:23.2889668Z Secret source: Actions
+2026-11-28T14:14:23.2890517Z Cache mode: read
+2026-11-28T14:14:23.2891189Z Prepare workflow directory
+2026-11-28T14:14:23.3218446Z Prepare all required actions
+2026-11-28T14:14:23.3317875Z Complete job name: report-build-status
+2026-11-28T14:14:23.9949564Z ##[group]Run gh api -X POST "repos/$GITHUB_REPOSITORY/pages/telemetry" \
+2026-11-28T14:14:23.9950807Z [36;1mgh api -X POST "repos/$GITHUB_REPOSITORY/pages/telemetry" \[0m
+2026-11-28T14:14:23.9951822Z [36;1m  -F github_run_id="$GITHUB_RUN_ID" \[0m
+2026-11-28T14:14:23.9952578Z [36;1m  -F conclusion="$CONCLUSION"[0m
+2026-11-28T14:14:24.0329983Z shell: /usr/bin/bash -e {0}
+2026-11-28T14:14:24.0331114Z env:
+2026-11-28T14:14:24.0335577Z   GITHUB_TOKEN: ***
+2026-11-28T14:14:24.0336244Z   CONCLUSION: success
+2026-11-28T14:14:24.0336858Z ##[endgroup]
+2026-11-28T14:14:24.6963717Z {}
+2026-11-28T14:14:24.7132059Z Cleaning up orphan processes

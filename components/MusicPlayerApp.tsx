@@ -11,6 +11,8 @@ import {
   getNextTrackIndex,
   getPrevTrackIndex,
   getUpcomingQueue,
+  MUSIC_LIST_URL,
+  normalizeTracks,
   type RepeatMode,
   type Track,
 } from '@/lib/music';
@@ -353,7 +355,11 @@ export function MusicPlayerApp({
       retryCountRef.current = plan.nextAttempt;
       setBufferingDeferred(true);
       const resumeAt = Math.max(audio.currentTime || 0, lastGoodTimeRef.current || 0);
-      const baseUrl = plan.useFallbackProxy ? track.fallbackStreamUrl : track.streamUrl;
+      const isStaticExport = process.env.NEXT_PUBLIC_STATIC_EXPORT === 'true';
+      const baseUrl =
+        plan.useFallbackProxy && !isStaticExport
+          ? track.fallbackStreamUrl
+          : track.streamUrl;
       const retryUrl = buildRetryStreamUrl(baseUrl, plan.nextAttempt);
 
       if (retryTimerRef.current) {
@@ -383,22 +389,58 @@ export function MusicPlayerApp({
     setIsRefreshing(true);
     setLoadError(null);
     try {
-      const res = await fetch('/api/tracks', { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data.tracks)) {
-        throw new Error(data.error || 'Unable to load tracks.');
+      const res = await fetch(MUSIC_LIST_URL, {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        throw new Error(`Unable to load tracks (HTTP ${res.status}).`);
       }
-      setTracks(data.tracks);
-      if (data.tracks.length > 0 && currentIndex === -1) {
+      const raw = await res.json();
+      const normalized = normalizeTracks(raw);
+      setTracks(normalized);
+      if (normalized.length > 0 && currentIndex === -1) {
         setCurrentIndex(0);
       }
-      showHud(`Loaded ${data.tracks.length} tracks`);
+      showHud(`Loaded ${normalized.length} tracks`);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load tracks.');
     } finally {
       setIsRefreshing(false);
     }
   }, [currentIndex, showHud]);
+
+  // Keep static GitHub Pages deployments synchronized with the latest Koofr tracklist
+  useEffect(() => {
+    const shouldClientSync =
+      initialTracks.length === 0 || process.env.NEXT_PUBLIC_STATIC_EXPORT === 'true';
+    if (!shouldClientSync) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(MUSIC_LIST_URL, {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok || cancelled) return;
+        const raw = await res.json();
+        const normalized = normalizeTracks(raw);
+        if (cancelled || normalized.length === 0) return;
+        setTracks(normalized);
+        setLoadError(null);
+        setCurrentIndex((prev) => (prev === -1 ? 0 : Math.min(prev, normalized.length - 1)));
+      } catch {
+        if (!cancelled && initialTracks.length === 0) {
+          setLoadError('Unable to reach the music server. Please try again.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialTracks.length]);
 
   const recordHistory = useCallback((prevTrack: Track | null) => {
     if (!prevTrack) return;
