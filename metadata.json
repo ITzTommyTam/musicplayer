@@ -1,0 +1,6 @@
+{
+  "name": "Sóng — Trình phát nhạc tối giản",
+  "description": "Trình phát nhạc trực tuyến tối giản hỗ trợ phát liên tục FLAC chất lượng cao, tìm kiếm thông minh và điều khiển bằng phím tắt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

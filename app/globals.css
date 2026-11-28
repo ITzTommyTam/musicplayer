@@ -1,0 +1,196 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme inline {
+  --font-display: var(--font-display), "Plus Jakarta Sans", sans-serif;
+  --font-sans: var(--font-sans), system-ui, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    scroll-behavior: smooth;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+}
+
+/* Smooth GPU-composited vinyl disc & ambient motion keyframes */
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes aurora-drift-a {
+  0% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+  }
+  33% {
+    transform: translate3d(10%, 8%, 0) scale(1.14) rotate(16deg);
+  }
+  66% {
+    transform: translate3d(-4%, 14%, 0) scale(0.96) rotate(-10deg);
+  }
+  100% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+  }
+}
+
+@keyframes aurora-drift-b {
+  0% {
+    transform: translate3d(8%, 6%, 0) scale(1.05) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(-12%, -10%, 0) scale(1.18) rotate(-22deg);
+  }
+  100% {
+    transform: translate3d(8%, 6%, 0) scale(1.05) rotate(0deg);
+  }
+}
+
+@keyframes aurora-drift-c {
+  0% {
+    transform: translate3d(0%, 10%, 0) scale(0.92);
+  }
+  50% {
+    transform: translate3d(14%, -12%, 0) scale(1.16);
+  }
+  100% {
+    transform: translate3d(0%, 10%, 0) scale(0.92);
+  }
+}
+
+@keyframes conic-sweep {
+  from {
+    transform: translate3d(-50%, -50%, 0) rotate(0deg);
+  }
+  to {
+    transform: translate3d(-50%, -50%, 0) rotate(360deg);
+  }
+}
+
+@keyframes float-ring {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.95);
+    opacity: 0.14;
+  }
+  50% {
+    transform: translate3d(18px, -24px, 0) scale(1.08);
+    opacity: 0.28;
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(0.95);
+    opacity: 0.14;
+  }
+}
+
+.vinyl-spin {
+  animation: vinyl-spin 16s linear infinite;
+  will-change: transform;
+}
+
+.vinyl-spin-mini {
+  animation: vinyl-spin 10s linear infinite;
+  will-change: transform;
+}
+
+.aurora-a {
+  animation: aurora-drift-a 18s ease-in-out infinite;
+  will-change: transform;
+}
+
+.aurora-b {
+  animation: aurora-drift-b 22s ease-in-out infinite;
+  will-change: transform;
+}
+
+.aurora-c {
+  animation: aurora-drift-c 15s ease-in-out infinite;
+  will-change: transform;
+}
+
+.conic-sweep {
+  animation: conic-sweep 34s linear infinite;
+  will-change: transform;
+}
+
+.float-ring {
+  animation: float-ring 11s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Custom sleek range sliders for audio scrubber and volume */
+input[type="range"].audio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].audio-range:focus-visible {
+  outline: 2px solid rgba(232, 184, 109, 0.7);
+  outline-offset: 2px;
+  border-radius: 9999px;
+}
+
+input[type="range"].audio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 11px;
+  width: 11px;
+  border-radius: 9999px;
+  background: #fafafa;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].audio-range:hover::-webkit-slider-thumb {
+  transform: scale(1.22);
+}
+
+input[type="range"].audio-range::-moz-range-thumb {
+  height: 11px;
+  width: 11px;
+  border: none;
+  border-radius: 9999px;
+  background: #fafafa;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

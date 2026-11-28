@@ -1,0 +1,1096 @@
+'use client';
+
+import { AlertCircle, RefreshCw } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createShuffleOrder,
+  cycleRepeatMode,
+  filterTracks,
+  getCollectionFilters,
+  getNextTrackIndex,
+  getPrevTrackIndex,
+  getUpcomingQueue,
+  type RepeatMode,
+  type Track,
+} from '@/lib/music';
+import {
+  BUFFER_INDICATOR_DELAY_MS,
+  buildRetryStreamUrl,
+  getRecoveryPlan,
+  resolveBufferedEnd,
+  SEEK_STALL_RECOVERY_MS,
+  shouldIgnorePauseEvent,
+  STALL_RECOVERY_MS,
+} from '@/lib/playback-state';
+import { AmbientBackdrop } from './AmbientBackdrop';
+import { BottomDock, type AppView } from './BottomDock';
+import { FocusStage } from './FocusStage';
+import { NowPlayingCard } from './NowPlayingCard';
+import { QueueView } from './QueueView';
+import { TrackList } from './TrackList';
+
+interface MusicPlayerAppProps {
+  initialTracks: Track[];
+  initialError: string | null;
+}
+
+export function MusicPlayerApp({
+  initialTracks,
+  initialError,
+}: MusicPlayerAppProps) {
+  const [tracks, setTracks] = useState<Track[]>(initialTracks);
+  const [loadError, setLoadError] = useState<string | null>(initialError);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const [currentIndex, setCurrentIndex] = useState<number>(
+    initialTracks.length > 0 ? 0 : -1
+  );
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [bufferedTime, setBufferedTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [isMuted, setIsMuted] = useState(false);
+  const [isShuffle, setIsShuffle] = useState(false);
+  const [shuffleOrder, setShuffleOrder] = useState<number[] | null>(null);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
+  const [history, setHistory] = useState<Track[]>([]);
+
+  const [activeView, setActiveView] = useState<AppView>('library');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCollection, setSelectedCollection] = useState('all');
+  const [hudMessage, setHudMessage] = useState<string | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bufferIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stallWatchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Playback state machine refs (prevents stale promises & transient pause glitches)
+  const wantPlayingRef = useRef(false);
+  const isSwitchingTrackRef = useRef(false);
+  const playTokenRef = useRef(0);
+  const retryCountRef = useRef(0);
+  const lastGoodTimeRef = useRef(0);
+  const lastObservedTimeRef = useRef(0);
+  const pendingSeekTargetRef = useRef<number | null>(null);
+  const pendingSeekOnLoadedRef = useRef<number | null>(null);
+  const activeTrackRef = useRef<Track | null>(null);
+
+  const currentTrack =
+    currentIndex >= 0 && currentIndex < tracks.length ? tracks[currentIndex] : null;
+
+  useEffect(() => {
+    activeTrackRef.current = currentTrack;
+  }, [currentTrack]);
+
+  const collections = useMemo(() => getCollectionFilters(tracks), [tracks]);
+  const filteredTracks = useMemo(
+    () => filterTracks(tracks, searchQuery, selectedCollection),
+    [tracks, searchQuery, selectedCollection]
+  );
+
+  const upcomingQueue = useMemo(
+    () => getUpcomingQueue(tracks, currentIndex, repeatMode, shuffleOrder, 20),
+    [tracks, currentIndex, repeatMode, shuffleOrder]
+  );
+
+  const nextTrack = upcomingQueue.length > 0 ? upcomingQueue[0].track : null;
+
+  const showHud = useCallback((message: string) => {
+    setHudMessage(message);
+    if (hudTimerRef.current) {
+      clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = setTimeout(() => {
+      setHudMessage(null);
+    }, 1400);
+  }, []);
+
+  const clearRecoveryTimers = useCallback(() => {
+    if (bufferIndicatorTimerRef.current) {
+      clearTimeout(bufferIndicatorTimerRef.current);
+      bufferIndicatorTimerRef.current = null;
+    }
+    if (stallWatchdogTimerRef.current) {
+      clearTimeout(stallWatchdogTimerRef.current);
+      stallWatchdogTimerRef.current = null;
+    }
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  const setBufferingDeferred = useCallback((immediate: boolean) => {
+    if (!wantPlayingRef.current) return;
+    if (immediate) {
+      if (bufferIndicatorTimerRef.current) {
+        clearTimeout(bufferIndicatorTimerRef.current);
+        bufferIndicatorTimerRef.current = null;
+      }
+      setIsBuffering(true);
+      return;
+    }
+    if (bufferIndicatorTimerRef.current) return;
+    bufferIndicatorTimerRef.current = setTimeout(() => {
+      bufferIndicatorTimerRef.current = null;
+      if (wantPlayingRef.current) {
+        setIsBuffering(true);
+      }
+    }, BUFFER_INDICATOR_DELAY_MS);
+  }, []);
+
+  const clearBufferingNow = useCallback(() => {
+    if (bufferIndicatorTimerRef.current) {
+      clearTimeout(bufferIndicatorTimerRef.current);
+      bufferIndicatorTimerRef.current = null;
+    }
+    if (stallWatchdogTimerRef.current) {
+      clearTimeout(stallWatchdogTimerRef.current);
+      stallWatchdogTimerRef.current = null;
+    }
+    setIsBuffering(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+      if (seekDebounceTimerRef.current) clearTimeout(seekDebounceTimerRef.current);
+      clearRecoveryTimers();
+    };
+  }, [clearRecoveryTimers]);
+
+  const updateBufferedProgress = useCallback((audio: HTMLAudioElement) => {
+    try {
+      setBufferedTime(resolveBufferedEnd(audio.buffered, audio.currentTime));
+    } catch {
+      // ignore invalid range reads
+    }
+  }, []);
+
+  // Intentionally do NOT fire background full-track fetches on row hover:
+  // Koofr WebDAV throttles concurrent downloads, so keeping 100% of bandwidth
+  // dedicated to the actively playing track prevents mid-song buffering stalls.
+  const warmTrack = useCallback((_track: Track | null) => {
+    // no-op: active playback gets exclusive Worker/Koofr bandwidth
+  }, []);
+
+  // Only preload metadata (~64KB header) for the upcoming Next track during the final
+  // 35 seconds of the current track when already buffered well ahead.
+  useEffect(() => {
+    const preloader = preloadAudioRef.current;
+    if (!preloader) return;
+    if (
+      !nextTrack ||
+      !isPlaying ||
+      duration <= 0 ||
+      duration - currentTime > 35 ||
+      bufferedTime < currentTime + 15
+    ) {
+      return;
+    }
+    if (preloader.dataset.trackId !== nextTrack.id) {
+      preloader.dataset.trackId = nextTrack.id;
+      preloader.src = nextTrack.streamUrl;
+      preloader.load();
+    }
+  }, [bufferedTime, currentTime, duration, isPlaying, nextTrack]);
+
+  // Attach initial track metadata on mount without starting playback
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !currentTrack) return;
+    if (!audio.dataset.trackId) {
+      audio.dataset.trackId = currentTrack.id;
+      audio.src = currentTrack.streamUrl;
+    }
+  }, [currentTrack]);
+
+  const triggerRecoveryRef = useRef<((reason: 'stall' | 'error') => void) | null>(null);
+
+  const armStallWatchdog = useCallback((isSeeking = false) => {
+    if (!wantPlayingRef.current) return;
+    if (stallWatchdogTimerRef.current) {
+      clearTimeout(stallWatchdogTimerRef.current);
+    }
+    const snapshotTime = audioRef.current?.currentTime ?? lastGoodTimeRef.current;
+    const timeoutMs = isSeeking ? SEEK_STALL_RECOVERY_MS : STALL_RECOVERY_MS;
+    stallWatchdogTimerRef.current = setTimeout(() => {
+      stallWatchdogTimerRef.current = null;
+      const audio = audioRef.current;
+      if (!audio || !wantPlayingRef.current) return;
+      const progressed = Math.abs(audio.currentTime - snapshotTime) > 0.15;
+      if (!progressed && !audio.ended) {
+        triggerRecoveryRef.current?.('stall');
+      }
+    }, timeoutMs);
+  }, []);
+
+  const executePlay = useCallback(
+    (
+      track: Track,
+      options: {
+        forceReload?: boolean;
+        overrideUrl?: string;
+        resumeAt?: number | null;
+        preserveRetries?: boolean;
+      } = {}
+    ) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      if (seekDebounceTimerRef.current) {
+        clearTimeout(seekDebounceTimerRef.current);
+        seekDebounceTimerRef.current = null;
+        pendingSeekTargetRef.current = null;
+      }
+      clearRecoveryTimers();
+
+      if (!options.preserveRetries) {
+        retryCountRef.current = 0;
+      }
+
+      const token = ++playTokenRef.current;
+      wantPlayingRef.current = true;
+
+      setAudioError(null);
+      setHasStarted(true);
+      setIsPlaying(true);
+
+      const targetUrl = options.overrideUrl ?? track.streamUrl;
+      const needsSourceChange =
+        options.forceReload || audio.dataset.trackId !== track.id || !audio.src;
+
+      if (needsSourceChange) {
+        isSwitchingTrackRef.current = true;
+        if (options.resumeAt !== undefined && options.resumeAt !== null && options.resumeAt > 0.5) {
+          pendingSeekOnLoadedRef.current = options.resumeAt;
+        } else {
+          pendingSeekOnLoadedRef.current = null;
+        }
+        setBufferingDeferred(true);
+        audio.dataset.trackId = track.id;
+        audio.src = targetUrl;
+        audio.load();
+      } else if (audio.readyState < 3) {
+        setBufferingDeferred(false);
+      }
+
+      armStallWatchdog();
+
+      const playPromise = audio.play();
+      if (playPromise !== undefined) {
+        playPromise
+          .then(() => {
+            if (playTokenRef.current !== token) return;
+            isSwitchingTrackRef.current = false;
+            if (wantPlayingRef.current) {
+              setIsPlaying(true);
+              if (audio.readyState >= 3) {
+                clearBufferingNow();
+              }
+            }
+          })
+          .catch((err) => {
+            if (playTokenRef.current !== token) return;
+            isSwitchingTrackRef.current = false;
+            // AbortError occurs when a rapid track switch or reload supersedes this play()
+            if (err && err.name === 'AbortError') return;
+            if (err && err.name === 'NotAllowedError') {
+              wantPlayingRef.current = false;
+              setIsPlaying(false);
+              clearBufferingNow();
+              return;
+            }
+            // Genuine stream/network failure -> trigger automatic recovery instead of silent pause
+            triggerRecoveryRef.current?.('error');
+          });
+      }
+    },
+    [armStallWatchdog, clearBufferingNow, clearRecoveryTimers, setBufferingDeferred]
+  );
+
+  // Automatic stall & error recovery: retries direct Worker cleanly, then falls back
+  // to capped 4 MiB `/api/stream` before ever showing an error state.
+  useEffect(() => {
+    triggerRecoveryRef.current = (reason) => {
+      const track = activeTrackRef.current;
+      const audio = audioRef.current;
+      if (!track || !audio || !wantPlayingRef.current) return;
+
+      // On first stall where media already has data, try a gentle play() nudge first
+      if (reason === 'stall' && retryCountRef.current === 0 && audio.readyState >= 2) {
+        retryCountRef.current = 1;
+        setBufferingDeferred(true);
+        audio.play().catch(() => {});
+        armStallWatchdog();
+        return;
+      }
+
+      const plan = getRecoveryPlan(retryCountRef.current);
+      if (!plan.shouldRetry) {
+        wantPlayingRef.current = false;
+        isSwitchingTrackRef.current = false;
+        clearRecoveryTimers();
+        setIsBuffering(false);
+        setIsPlaying(false);
+        setAudioError(
+          'Audio stream connection was interrupted. Click Retry to resume playback.'
+        );
+        return;
+      }
+
+      retryCountRef.current = plan.nextAttempt;
+      setBufferingDeferred(true);
+      const resumeAt = Math.max(audio.currentTime || 0, lastGoodTimeRef.current || 0);
+      const baseUrl = plan.useFallbackProxy ? track.fallbackStreamUrl : track.streamUrl;
+      const retryUrl = buildRetryStreamUrl(baseUrl, plan.nextAttempt);
+
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+      }
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        if (!wantPlayingRef.current || activeTrackRef.current?.id !== track.id) return;
+        executePlay(track, {
+          forceReload: true,
+          overrideUrl: retryUrl,
+          resumeAt,
+          preserveRetries: true,
+        });
+      }, plan.delayMs);
+    };
+  }, [armStallWatchdog, clearRecoveryTimers, executePlay, setBufferingDeferred]);
+
+  const startAudioForTrack = useCallback(
+    (track: Track) => {
+      executePlay(track);
+    },
+    [executePlay]
+  );
+
+  const handleRefreshLibrary = useCallback(async () => {
+    setIsRefreshing(true);
+    setLoadError(null);
+    try {
+      const res = await fetch('/api/tracks', { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !Array.isArray(data.tracks)) {
+        throw new Error(data.error || 'Unable to load tracks.');
+      }
+      setTracks(data.tracks);
+      if (data.tracks.length > 0 && currentIndex === -1) {
+        setCurrentIndex(0);
+      }
+      showHud(`Loaded ${data.tracks.length} tracks`);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load tracks.');
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [currentIndex, showHud]);
+
+  const recordHistory = useCallback((prevTrack: Track | null) => {
+    if (!prevTrack) return;
+    setHistory((prev) => {
+      const deduped = prev.filter((item) => item.id !== prevTrack.id);
+      return [prevTrack, ...deduped].slice(0, 12);
+    });
+  }, []);
+
+  const playIndex = useCallback(
+    (targetIndex: number) => {
+      if (targetIndex < 0 || targetIndex >= tracks.length) return;
+      const targetTrack = tracks[targetIndex];
+      if (currentIndex !== targetIndex && currentTrack) {
+        recordHistory(currentTrack);
+      }
+      lastGoodTimeRef.current = 0;
+      lastObservedTimeRef.current = 0;
+      setCurrentIndex(targetIndex);
+      setCurrentTime(0);
+      setBufferedTime(0);
+      setDuration(0);
+      startAudioForTrack(targetTrack);
+    },
+    [currentIndex, currentTrack, recordHistory, startAudioForTrack, tracks]
+  );
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.volume = isMuted ? 0 : volume;
+    audio.muted = isMuted;
+  }, [volume, isMuted]);
+
+  const handleTogglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || !currentTrack) return;
+
+    if (wantPlayingRef.current || isPlaying) {
+      wantPlayingRef.current = false;
+      isSwitchingTrackRef.current = false;
+      playTokenRef.current += 1;
+      clearRecoveryTimers();
+      audio.pause();
+      setIsPlaying(false);
+      setIsBuffering(false);
+      return;
+    }
+
+    startAudioForTrack(currentTrack);
+  }, [clearRecoveryTimers, currentTrack, isPlaying, startAudioForTrack]);
+
+  const handleRetryTrack = useCallback(() => {
+    if (!currentTrack) return;
+    executePlay(currentTrack, {
+      forceReload: true,
+      resumeAt: lastGoodTimeRef.current,
+    });
+  }, [currentTrack, executePlay]);
+
+  const handleSelectTrack = useCallback(
+    (track: Track) => {
+      const idx = tracks.findIndex((t) => t.id === track.id);
+      if (idx === -1) return;
+      if (idx === currentIndex) {
+        handleTogglePlay();
+        return;
+      }
+      if (isShuffle) {
+        setShuffleOrder(createShuffleOrder(tracks.length, idx));
+      }
+      playIndex(idx);
+    },
+    [currentIndex, handleTogglePlay, isShuffle, playIndex, tracks]
+  );
+
+  const handleNext = useCallback(
+    (isAutoAdvance: boolean = false) => {
+      const nextIdx = getNextTrackIndex(
+        currentIndex,
+        tracks.length,
+        repeatMode,
+        shuffleOrder,
+        isAutoAdvance
+      );
+      if (nextIdx === null) {
+        wantPlayingRef.current = false;
+        setIsPlaying(false);
+        clearBufferingNow();
+        return;
+      }
+      if (nextIdx === currentIndex && audioRef.current) {
+        lastGoodTimeRef.current = 0;
+        lastObservedTimeRef.current = 0;
+        audioRef.current.currentTime = 0;
+        setCurrentTime(0);
+        wantPlayingRef.current = true;
+        audioRef.current.play().catch(() => {});
+        return;
+      }
+      playIndex(nextIdx);
+    },
+    [clearBufferingNow, currentIndex, playIndex, repeatMode, shuffleOrder, tracks.length]
+  );
+
+  const handlePrev = useCallback(() => {
+    const result = getPrevTrackIndex(
+      currentIndex,
+      tracks.length,
+      repeatMode,
+      shuffleOrder,
+      currentTime
+    );
+    if (!result) return;
+    if (result.restartOnly && audioRef.current) {
+      lastGoodTimeRef.current = 0;
+      audioRef.current.currentTime = 0;
+      setCurrentTime(0);
+      return;
+    }
+    playIndex(result.index);
+  }, [currentIndex, currentTime, playIndex, repeatMode, shuffleOrder, tracks.length]);
+
+  // Direct commit seek (called once on scrubber pointerUp / release -> zero Range request storms!)
+  const handleSeek = useCallback(
+    (nextTime: number) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      const maxDuration =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : duration;
+      const clamped = Math.max(
+        0,
+        Number.isFinite(maxDuration) && maxDuration > 0
+          ? Math.min(maxDuration, nextTime)
+          : nextTime
+      );
+      pendingSeekTargetRef.current = null;
+      if (seekDebounceTimerRef.current) {
+        clearTimeout(seekDebounceTimerRef.current);
+        seekDebounceTimerRef.current = null;
+      }
+      lastGoodTimeRef.current = clamped;
+      setCurrentTime(clamped);
+
+      if (audio.readyState < 1) {
+        pendingSeekOnLoadedRef.current = clamped;
+        return;
+      }
+
+      audio.currentTime = clamped;
+      if (wantPlayingRef.current) {
+        setBufferingDeferred(false);
+        armStallWatchdog(true);
+      }
+    },
+    [armStallWatchdog, duration, setBufferingDeferred]
+  );
+
+  // Coalesced rapid keyboard seek (pressing Right arrow 5x fast fires ONE clean seek after 150ms!)
+  const handleSeekRelative = useCallback(
+    (deltaSeconds: number) => {
+      const audio = audioRef.current;
+      if (!audio || !currentTrack) return;
+
+      const base =
+        pendingSeekTargetRef.current !== null
+          ? pendingSeekTargetRef.current
+          : audio.currentTime || currentTime;
+      const max =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : base + Math.max(0, deltaSeconds);
+      const target = Math.max(0, Math.min(max, base + deltaSeconds));
+
+      pendingSeekTargetRef.current = target;
+      lastGoodTimeRef.current = target;
+      setCurrentTime(target);
+      showHud(deltaSeconds > 0 ? `Forward +${deltaSeconds}s` : `Back ${deltaSeconds}s`);
+
+      if (seekDebounceTimerRef.current) {
+        clearTimeout(seekDebounceTimerRef.current);
+      }
+      seekDebounceTimerRef.current = setTimeout(() => {
+        const finalTarget = pendingSeekTargetRef.current;
+        pendingSeekTargetRef.current = null;
+        seekDebounceTimerRef.current = null;
+        if (finalTarget !== null && audioRef.current) {
+          if (audioRef.current.readyState < 1) {
+            pendingSeekOnLoadedRef.current = finalTarget;
+          } else {
+            audioRef.current.currentTime = finalTarget;
+            if (wantPlayingRef.current) {
+              setBufferingDeferred(false);
+              armStallWatchdog(true);
+            }
+          }
+        }
+      }, 150);
+    },
+    [armStallWatchdog, currentTime, currentTrack, setBufferingDeferred, showHud]
+  );
+
+  const handleToggleShuffle = useCallback(() => {
+    setIsShuffle((prev) => {
+      const next = !prev;
+      if (next) {
+        setShuffleOrder(createShuffleOrder(tracks.length, currentIndex));
+        showHud('Shuffle On');
+      } else {
+        setShuffleOrder(null);
+        showHud('Shuffle Off');
+      }
+      return next;
+    });
+  }, [currentIndex, showHud, tracks.length]);
+
+  const handleCycleRepeat = useCallback(() => {
+    setRepeatMode((prev) => {
+      const next = cycleRepeatMode(prev);
+      const label =
+        next === 'all' ? 'Repeat All' : next === 'one' ? 'Repeat One' : 'Repeat Off';
+      showHud(label);
+      return next;
+    });
+  }, [showHud]);
+
+  const handleVolumeChange = useCallback((nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, Number(nextVol.toFixed(2))));
+    setVolume(clamped);
+    if (clamped > 0) {
+      setIsMuted(false);
+    }
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      showHud(next ? 'Muted' : `Volume ${Math.round(volume * 100)}%`);
+      return next;
+    });
+  }, [showHud, volume]);
+
+  const handlePlayAll = useCallback(() => {
+    if (filteredTracks.length === 0) return;
+    setIsShuffle(false);
+    setShuffleOrder(null);
+    const firstIdx = tracks.findIndex((t) => t.id === filteredTracks[0].id);
+    if (firstIdx !== -1) {
+      playIndex(firstIdx);
+    }
+  }, [filteredTracks, playIndex, tracks]);
+
+  const handleShuffleAll = useCallback(() => {
+    if (tracks.length === 0) return;
+    const randomStart = Math.floor(Math.random() * tracks.length);
+    setIsShuffle(true);
+    setShuffleOrder(createShuffleOrder(tracks.length, randomStart));
+    playIndex(randomStart);
+    showHud('Shuffling library');
+  }, [playIndex, showHud, tracks.length]);
+
+  const handleFocusSearch = useCallback(() => {
+    setActiveView('library');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }, 60);
+  }, []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [activeView]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !currentTrack) {
+      return;
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        album: currentTrack.album,
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (!wantPlayingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (wantPlayingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler('previoustrack', () => handlePrev());
+      navigator.mediaSession.setActionHandler('nexttrack', () => handleNext(false));
+    } catch {
+      // Ignore unsupported MediaSession actions
+    }
+  }, [currentTrack, handleNext, handlePrev, handleTogglePlay]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const isInputFocused =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable;
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        handleFocusSearch();
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        if (isInputFocused) {
+          if (searchQuery.length > 0) {
+            setSearchQuery('');
+          }
+          target.blur();
+          return;
+        }
+        if (activeView !== 'library') {
+          setActiveView('library');
+        }
+        return;
+      }
+
+      if (isInputFocused || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+
+      const key = event.key;
+      const lower = key.toLowerCase();
+
+      if (key === '/') {
+        event.preventDefault();
+        handleFocusSearch();
+      } else if (key === ' ' || lower === 'k') {
+        event.preventDefault();
+        handleTogglePlay();
+        showHud(wantPlayingRef.current ? 'Playing' : 'Paused');
+      } else if (key === 'ArrowRight' && event.shiftKey) {
+        event.preventDefault();
+        handleNext(false);
+        showHud('Next Track');
+      } else if (key === 'ArrowLeft' && event.shiftKey) {
+        event.preventDefault();
+        handlePrev();
+        showHud('Previous Track');
+      } else if (lower === 'n') {
+        event.preventDefault();
+        handleNext(false);
+        showHud('Next Track');
+      } else if (lower === 'p') {
+        event.preventDefault();
+        handlePrev();
+        showHud('Previous Track');
+      } else if (key === 'ArrowRight' || lower === 'l') {
+        event.preventDefault();
+        handleSeekRelative(5);
+      } else if (key === 'ArrowLeft' || lower === 'j') {
+        event.preventDefault();
+        handleSeekRelative(-5);
+      } else if (key === 'ArrowUp') {
+        event.preventDefault();
+        const nextVol = Math.min(1, Number((volume + 0.05).toFixed(2)));
+        handleVolumeChange(nextVol);
+        showHud(`Volume ${Math.round(nextVol * 100)}%`);
+      } else if (key === 'ArrowDown') {
+        event.preventDefault();
+        const nextVol = Math.max(0, Number((volume - 0.05).toFixed(2)));
+        handleVolumeChange(nextVol);
+        showHud(`Volume ${Math.round(nextVol * 100)}%`);
+      } else if (lower === 'm') {
+        event.preventDefault();
+        handleToggleMute();
+      } else if (lower === 's') {
+        event.preventDefault();
+        handleToggleShuffle();
+      } else if (lower === 'r') {
+        event.preventDefault();
+        handleCycleRepeat();
+      } else if (lower === 'f') {
+        event.preventDefault();
+        setActiveView((prev) => (prev === 'focus' ? 'library' : 'focus'));
+      } else if (lower === 'q') {
+        event.preventDefault();
+        setActiveView((prev) => (prev === 'queue' ? 'library' : 'queue'));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeView,
+    handleCycleRepeat,
+    handleFocusSearch,
+    handleNext,
+    handlePrev,
+    handleSeekRelative,
+    handleToggleMute,
+    handleTogglePlay,
+    handleToggleShuffle,
+    handleVolumeChange,
+    searchQuery,
+    showHud,
+    volume,
+  ]);
+
+  return (
+    <div className="relative min-h-screen w-full overflow-x-clip bg-[#060609] text-zinc-100">
+      {/* Direct Cloudflare Edge Audio Engine with Stall Watchdog & Auto-Recovery */}
+      <audio
+        ref={audioRef}
+        preload="metadata"
+        onTimeUpdate={(e) => {
+          const audio = e.currentTarget;
+          const t = audio.currentTime;
+          if (pendingSeekTargetRef.current === null) {
+            setCurrentTime(t);
+          }
+          if (t > lastObservedTimeRef.current + 0.05) {
+            lastGoodTimeRef.current = t;
+            retryCountRef.current = 0;
+            if (isBuffering) {
+              clearBufferingNow();
+            }
+          }
+          lastObservedTimeRef.current = t;
+          updateBufferedProgress(audio);
+        }}
+        onProgress={(e) => updateBufferedProgress(e.currentTarget)}
+        onLoadedMetadata={(e) => {
+          const audio = e.currentTarget;
+          setDuration(audio.duration || 0);
+          updateBufferedProgress(audio);
+          if (pendingSeekOnLoadedRef.current !== null) {
+            const target = Math.min(
+              pendingSeekOnLoadedRef.current,
+              Number.isFinite(audio.duration) && audio.duration > 0
+                ? Math.max(0, audio.duration - 0.5)
+                : pendingSeekOnLoadedRef.current
+            );
+            pendingSeekOnLoadedRef.current = null;
+            audio.currentTime = target;
+            setCurrentTime(target);
+          }
+        }}
+        onLoadedData={(e) => {
+          updateBufferedProgress(e.currentTarget);
+          if (e.currentTarget.readyState >= 3) {
+            clearBufferingNow();
+          }
+        }}
+        onSeeking={() => {
+          if (wantPlayingRef.current) {
+            setBufferingDeferred(false);
+          }
+        }}
+        onSeeked={(e) => {
+          updateBufferedProgress(e.currentTarget);
+          if (e.currentTarget.readyState >= 3 || !wantPlayingRef.current) {
+            clearBufferingNow();
+          }
+        }}
+        onWaiting={(e) => {
+          if (wantPlayingRef.current) {
+            setBufferingDeferred(false);
+            armStallWatchdog(e.currentTarget.seeking);
+          }
+        }}
+        onStalled={(e) => {
+          if (wantPlayingRef.current) {
+            setBufferingDeferred(false);
+            armStallWatchdog(e.currentTarget.seeking);
+          }
+        }}
+        onCanPlay={(e) => {
+          clearBufferingNow();
+          updateBufferedProgress(e.currentTarget);
+          if (wantPlayingRef.current && e.currentTarget.paused && !isSwitchingTrackRef.current) {
+            e.currentTarget.play().catch(() => {});
+          }
+        }}
+        onCanPlayThrough={(e) => {
+          clearBufferingNow();
+          updateBufferedProgress(e.currentTarget);
+        }}
+        onPlaying={() => {
+          isSwitchingTrackRef.current = false;
+          retryCountRef.current = 0;
+          setIsPlaying(true);
+          setHasStarted(true);
+          clearBufferingNow();
+          setAudioError(null);
+        }}
+        onPause={(e) => {
+          const audio = e.currentTarget;
+          if (
+            shouldIgnorePauseEvent({
+              isSwitchingTrack: isSwitchingTrackRef.current,
+              wantPlaying: wantPlayingRef.current,
+              ended: audio.ended,
+              readyState: audio.readyState,
+              seeking: audio.seeking,
+            })
+          ) {
+            return;
+          }
+          wantPlayingRef.current = false;
+          clearRecoveryTimers();
+          setIsPlaying(false);
+          setIsBuffering(false);
+        }}
+        onEnded={() => {
+          clearRecoveryTimers();
+          handleNext(true);
+        }}
+        onError={() => {
+          if (!wantPlayingRef.current) return;
+          triggerRecoveryRef.current?.('error');
+        }}
+      />
+
+      {/* Lightweight Metadata-Only Preloader for Upcoming Next Track */}
+      <audio ref={preloadAudioRef} preload="metadata" muted aria-hidden="true" className="hidden" />
+
+      {/* Rich Animated Volumetric Drifting Smoke Background */}
+      <AmbientBackdrop
+        coverKey={currentTrack?.coverKey ?? 'underwater'}
+        isPlaying={isPlaying}
+      />
+
+      {/* Subtle Transient HUD Toast for Shortcuts */}
+      <AnimatePresence>
+        {hudMessage && (
+          <motion.div
+            key={hudMessage}
+            initial={{ opacity: 0, y: -10, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.96 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none fixed top-6 left-1/2 z-50 -translate-x-1/2 rounded-full border border-white/[0.12] bg-zinc-900/80 px-4 py-1.5 text-xs font-medium text-zinc-100 shadow-xl backdrop-blur-2xl"
+          >
+            {hudMessage}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Borderless iOS-style Main Content Stage */}
+      <main className="relative z-10 mx-auto max-w-6xl px-4 sm:px-8 pt-8 sm:pt-12 pb-32 sm:pb-28">
+        {(loadError || audioError) && (
+          <div
+            role="alert"
+            className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/25 bg-amber-950/35 px-4 py-3 text-xs text-amber-100 backdrop-blur-xl"
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+              <span>{loadError || audioError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={loadError ? handleRefreshLibrary : handleRetryTrack}
+              disabled={isRefreshing}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-300/30 bg-amber-300/15 px-3.5 text-xs font-medium text-amber-100 hover:bg-amber-300/25"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
+        {activeView === 'library' && (
+          <motion.div
+            key="view-library"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="grid grid-cols-1 gap-8 lg:grid-cols-[332px_minmax(0,1fr)] lg:items-start"
+          >
+            <div className="hidden lg:block lg:sticky lg:top-10">
+              <NowPlayingCard
+                track={currentTrack}
+                isPlaying={isPlaying}
+                hasStarted={hasStarted}
+                isBuffering={isBuffering}
+                currentTime={currentTime}
+                duration={duration}
+                onTogglePlay={handleTogglePlay}
+                onOpenFocus={() => setActiveView('focus')}
+              />
+            </div>
+
+            <TrackList
+              tracks={filteredTracks}
+              allTracksCount={tracks.length}
+              activeTrackId={currentTrack?.id ?? null}
+              isPlaying={isPlaying}
+              collections={collections}
+              selectedCollection={selectedCollection}
+              searchQuery={searchQuery}
+              searchInputRef={searchInputRef}
+              onSearchChange={setSearchQuery}
+              onSelectCollection={setSelectedCollection}
+              onSelectTrack={handleSelectTrack}
+              onWarmTrack={warmTrack}
+              onPlayAll={handlePlayAll}
+              onShuffleAll={handleShuffleAll}
+              onClearFilters={() => {
+                setSearchQuery('');
+                setSelectedCollection('all');
+              }}
+            />
+          </motion.div>
+        )}
+
+        {activeView === 'focus' && (
+          <motion.div
+            key="view-focus"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <FocusStage
+              track={currentTrack}
+              nextTrack={nextTrack}
+              isPlaying={isPlaying}
+              hasStarted={hasStarted}
+              isBuffering={isBuffering}
+              currentTime={currentTime}
+              bufferedTime={bufferedTime}
+              duration={duration}
+              onSeek={handleSeek}
+              onTogglePlay={handleTogglePlay}
+              onPlayNext={() => handleNext(false)}
+              onBackToLibrary={() => setActiveView('library')}
+            />
+          </motion.div>
+        )}
+
+        {activeView === 'queue' && (
+          <motion.div
+            key="view-queue"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <QueueView
+              currentTrack={currentTrack}
+              upcoming={upcomingQueue}
+              history={history}
+              isPlaying={isPlaying}
+              isShuffle={isShuffle}
+              repeatMode={repeatMode}
+              onSelectTrack={handleSelectTrack}
+              onWarmTrack={warmTrack}
+              onToggleShuffle={handleToggleShuffle}
+              onCycleRepeat={handleCycleRepeat}
+            />
+          </motion.div>
+        )}
+      </main>
+
+      {/* Ultra-Compact Floating Centered iOS Bottom Navigation & Playback Controls */}
+      <BottomDock
+        activeView={activeView}
+        onChangeView={setActiveView}
+        onFocusSearch={handleFocusSearch}
+        currentTrack={currentTrack}
+        isPlaying={isPlaying}
+        isBuffering={isBuffering}
+        currentTime={currentTime}
+        bufferedTime={bufferedTime}
+        duration={duration}
+        volume={volume}
+        isMuted={isMuted}
+        isShuffle={isShuffle}
+        repeatMode={repeatMode}
+        onTogglePlay={handleTogglePlay}
+        onPrev={handlePrev}
+        onNext={() => handleNext(false)}
+        onSeek={handleSeek}
+        onVolumeChange={handleVolumeChange}
+        onToggleMute={handleToggleMute}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+      />
+    </div>
+  );
+}
