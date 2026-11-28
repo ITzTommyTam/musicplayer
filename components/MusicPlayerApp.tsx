@@ -4,6 +4,17 @@ import { AlertCircle, RefreshCw } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  browserSupportsNativeAlac,
+  clearAlacCache,
+  decodeAlacTrackToBlobUrl,
+  evictCachedAlacEntry,
+  getCachedAlacEntry,
+  predecodeAlacTrack,
+  warmAlacWorker,
+} from '@/lib/alac-client';
+import { isM4aOrAlacPath } from '@/lib/alac-wav';
+import { ensureAudioAnalyser } from '@/lib/audio-analyser';
+import {
   AUTO_SCAN_INTERVAL_MS,
   createShuffleOrder,
   cycleRepeatMode,
@@ -68,6 +79,7 @@ export function MusicPlayerApp({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCollection, setSelectedCollection] = useState('all');
   const [hudMessage, setHudMessage] = useState<string | null>(null);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -94,6 +106,14 @@ export function MusicPlayerApp({
   const shuffleOrderRef = useRef<number[] | null>(null);
   const syncInFlightRef = useRef(false);
   const lastSyncTimestampRef = useRef(0);
+  const alacAbortControllerRef = useRef<AbortController | null>(null);
+  const alacSessionTokenRef = useRef(0);
+  const isDecodingAlacRef = useRef(false);
+  const alacAttemptedTrackIdRef = useRef<string | null>(null);
+  const knownAlacTrackIdsRef = useRef<Set<string>>(new Set());
+  const knownNativeM4aTrackIdsRef = useRef<Set<string>>(new Set());
+  const alacFullDurationRef = useRef<number | null>(null);
+  const activePartialBlobUrlRef = useRef<string | null>(null);
 
   const currentTrack =
     currentIndex >= 0 && currentIndex < tracks.length ? tracks[currentIndex] : null;
@@ -183,13 +203,39 @@ export function MusicPlayerApp({
     setIsBuffering(false);
   }, []);
 
+  const revokePartialBlobUrl = useCallback((url?: string | null) => {
+    const target = url ?? activePartialBlobUrlRef.current;
+    if (!target) return;
+    if (target === activePartialBlobUrlRef.current) {
+      activePartialBlobUrlRef.current = null;
+    }
+    try {
+      URL.revokeObjectURL(target);
+    } catch {
+      // ignore invalid or already-revoked URL
+    }
+  }, []);
+
+  const abortAlacDecode = useCallback(() => {
+    alacSessionTokenRef.current += 1;
+    if (alacAbortControllerRef.current) {
+      alacAbortControllerRef.current.abort();
+      alacAbortControllerRef.current = null;
+    }
+    isDecodingAlacRef.current = false;
+    alacFullDurationRef.current = null;
+    revokePartialBlobUrl();
+  }, [revokePartialBlobUrl]);
+
   useEffect(() => {
     return () => {
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
       if (seekDebounceTimerRef.current) clearTimeout(seekDebounceTimerRef.current);
       clearRecoveryTimers();
+      abortAlacDecode();
+      clearAlacCache();
     };
-  }, [clearRecoveryTimers]);
+  }, [abortAlacDecode, clearRecoveryTimers]);
 
   const updateBufferedProgress = useCallback((audio: HTMLAudioElement) => {
     try {
@@ -206,11 +252,18 @@ export function MusicPlayerApp({
     // no-op: active playback gets exclusive Worker/Koofr bandwidth
   }, []);
 
-  // Only preload metadata (~64KB header) for the upcoming Next track during the final
-  // 35 seconds of the current track when already buffered well ahead.
+  // Pre-warm the ALAC WebAssembly worker on mount so the first `.m4a` click has zero worker cold-start lag
   useEffect(() => {
-    const preloader = preloadAudioRef.current;
-    if (!preloader) return;
+    const timer = window.setTimeout(() => {
+      warmAlacWorker();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Preload the upcoming Next track during the final 35 seconds of the current track:
+  // - For `.m4a` ALAC tracks on non-Safari browsers: silently pre-decode into the 5-track LRU Blob cache (0 ms next transition!)
+  // - For FLAC/AAC tracks: preload metadata via the lightweight hidden <audio> element
+  useEffect(() => {
     if (
       !nextTrack ||
       !isPlaying ||
@@ -220,6 +273,18 @@ export function MusicPlayerApp({
     ) {
       return;
     }
+
+    if (
+      isM4aOrAlacPath(nextTrack.fileName) &&
+      !browserSupportsNativeAlac() &&
+      !knownNativeM4aTrackIdsRef.current.has(nextTrack.id)
+    ) {
+      predecodeAlacTrack(nextTrack.id, nextTrack.streamUrl);
+      return;
+    }
+
+    const preloader = preloadAudioRef.current;
+    if (!preloader) return;
     if (preloader.dataset.trackId !== nextTrack.id) {
       preloader.dataset.trackId = nextTrack.id;
       preloader.src = nextTrack.streamUrl;
@@ -238,6 +303,9 @@ export function MusicPlayerApp({
   }, [currentTrack]);
 
   const triggerRecoveryRef = useRef<((reason: 'stall' | 'error') => void) | null>(null);
+  const startAlacDecodeRef = useRef<((track: Track, resumeAt?: number | null) => void) | null>(
+    null
+  );
 
   const armStallWatchdog = useCallback((isSeeking = false) => {
     if (!wantPlayingRef.current) return;
@@ -249,7 +317,7 @@ export function MusicPlayerApp({
     stallWatchdogTimerRef.current = setTimeout(() => {
       stallWatchdogTimerRef.current = null;
       const audio = audioRef.current;
-      if (!audio || !wantPlayingRef.current) return;
+      if (!audio || !wantPlayingRef.current || isDecodingAlacRef.current) return;
       const progressed = Math.abs(audio.currentTime - snapshotTime) > 0.15;
       if (!progressed && !audio.ended) {
         triggerRecoveryRef.current?.('stall');
@@ -265,10 +333,19 @@ export function MusicPlayerApp({
         overrideUrl?: string;
         resumeAt?: number | null;
         preserveRetries?: boolean;
+        isDecodedAlac?: boolean;
+        keepAlacDecodeAlive?: boolean;
+        silentUpgrade?: boolean;
       } = {}
     ) => {
       const audio = audioRef.current;
       if (!audio) return;
+
+      // Unlock / attach the singleton AudioContext AnalyserNode inside the user playback gesture
+      const liveAnalyser = ensureAudioAnalyser(audio);
+      if (liveAnalyser) {
+        setAnalyserNode((prev) => (prev === liveAnalyser ? prev : liveAnalyser));
+      }
 
       if (seekDebounceTimerRef.current) {
         clearTimeout(seekDebounceTimerRef.current);
@@ -276,9 +353,34 @@ export function MusicPlayerApp({
         pendingSeekTargetRef.current = null;
       }
       clearRecoveryTimers();
+      if (!options.keepAlacDecodeAlive) {
+        abortAlacDecode();
+      }
 
       if (!options.preserveRetries) {
         retryCountRef.current = 0;
+      }
+      if (!options.isDecodedAlac && alacAttemptedTrackIdRef.current !== track.id) {
+        alacAttemptedTrackIdRef.current = null;
+      }
+
+      // Fast path for `.m4a` tracks on browsers without native ALAC (Chrome/Edge/Firefox):
+      // 1) Reuse cached decoded WAV Blob URL immediately (0 ms start!)
+      // 2) Go STRAIGHT to the Range-backed ALAC probe/decoder instead of wasting 3-4 seconds
+      //    waiting for native <audio> to download and fail with MEDIA_ERR_SRC_NOT_SUPPORTED.
+      //    If the file turns out to be native AAC (`not-alac`), it falls back to <audio> in < 0.5s.
+      let resolvedUrl = options.overrideUrl ?? track.streamUrl;
+      let usingDecodedAlac = Boolean(options.isDecodedAlac);
+
+      if (!options.overrideUrl && isM4aOrAlacPath(track.fileName) && !browserSupportsNativeAlac()) {
+        const cached = getCachedAlacEntry(track.id);
+        if (cached) {
+          resolvedUrl = cached.blobUrl;
+          usingDecodedAlac = true;
+        } else if (!knownNativeM4aTrackIdsRef.current.has(track.id)) {
+          startAlacDecodeRef.current?.(track, options.resumeAt ?? null);
+          return;
+        }
       }
 
       const token = ++playTokenRef.current;
@@ -288,9 +390,11 @@ export function MusicPlayerApp({
       setHasStarted(true);
       setIsPlaying(true);
 
-      const targetUrl = options.overrideUrl ?? track.streamUrl;
       const needsSourceChange =
-        options.forceReload || audio.dataset.trackId !== track.id || !audio.src;
+        options.forceReload ||
+        usingDecodedAlac !== audio.src.startsWith('blob:') ||
+        audio.dataset.trackId !== track.id ||
+        !audio.src;
 
       if (needsSourceChange) {
         isSwitchingTrackRef.current = true;
@@ -299,11 +403,13 @@ export function MusicPlayerApp({
         } else {
           pendingSeekOnLoadedRef.current = null;
         }
-        setBufferingDeferred(true);
+        if (!options.silentUpgrade) {
+          setBufferingDeferred(true);
+        }
         audio.dataset.trackId = track.id;
-        audio.src = targetUrl;
+        audio.src = resolvedUrl;
         audio.load();
-      } else if (audio.readyState < 3) {
+      } else if (audio.readyState < 3 && !options.silentUpgrade) {
         setBufferingDeferred(false);
       }
 
@@ -333,21 +439,188 @@ export function MusicPlayerApp({
               clearBufferingNow();
               return;
             }
-            // Genuine stream/network failure -> trigger automatic recovery instead of silent pause
+            // Genuine stream/codec failure -> trigger automatic ALAC decode or network recovery
             triggerRecoveryRef.current?.('error');
           });
       }
     },
-    [armStallWatchdog, clearBufferingNow, clearRecoveryTimers, setBufferingDeferred]
+    [abortAlacDecode, armStallWatchdog, clearBufferingNow, clearRecoveryTimers, setBufferingDeferred]
   );
 
-  // Automatic stall & error recovery: retries direct Worker cleanly, then falls back
-  // to capped 4 MiB `/api/stream` before ever showing an error state.
+  // Off-main-thread WebAssembly ALAC decoder for browsers without native ALAC support.
+  // Uses HTTP Range partial fetching to start decoding and playing early before the full file finishes downloading.
+  useEffect(() => {
+    startAlacDecodeRef.current = (track, resumeAt = null) => {
+      abortAlacDecode();
+      clearRecoveryTimers();
+
+      const controller = new AbortController();
+      alacAbortControllerRef.current = controller;
+      isDecodingAlacRef.current = true;
+      alacAttemptedTrackIdRef.current = track.id;
+
+      const sessionToken = ++alacSessionTokenRef.current;
+      playTokenRef.current += 1;
+      wantPlayingRef.current = true;
+      isSwitchingTrackRef.current = true;
+
+      setAudioError(null);
+      setHasStarted(true);
+      setIsPlaying(true);
+      setBufferingDeferred(true);
+
+      void decodeAlacTrackToBlobUrl(track.id, track.streamUrl, {
+        signal: controller.signal,
+        onPartialReady: (partialEntry) => {
+          if (
+            controller.signal.aborted ||
+            alacSessionTokenRef.current !== sessionToken ||
+            !wantPlayingRef.current ||
+            activeTrackRef.current?.id !== track.id
+          ) {
+            revokePartialBlobUrl(partialEntry.blobUrl);
+            return;
+          }
+
+          knownAlacTrackIdsRef.current.add(track.id);
+          alacFullDurationRef.current = partialEntry.duration;
+          setDuration(partialEntry.duration);
+          setBufferedTime(partialEntry.decodedDuration);
+
+          const requestedStart = pendingSeekOnLoadedRef.current ?? resumeAt ?? 0;
+          if (requestedStart > Math.max(0, partialEntry.decodedDuration - 1)) {
+            // Requested seek position lies past the initial partial chunk; wait for full decode.
+            revokePartialBlobUrl(partialEntry.blobUrl);
+            return;
+          }
+
+          revokePartialBlobUrl();
+          activePartialBlobUrlRef.current = partialEntry.blobUrl;
+
+          executePlay(track, {
+            forceReload: true,
+            overrideUrl: partialEntry.blobUrl,
+            resumeAt: requestedStart > 0.5 ? requestedStart : null,
+            isDecodedAlac: true,
+            keepAlacDecodeAlive: true,
+          });
+        },
+      }).then((outcome) => {
+        if (
+          controller.signal.aborted ||
+          alacSessionTokenRef.current !== sessionToken ||
+          activeTrackRef.current?.id !== track.id
+        ) {
+          return;
+        }
+
+        isDecodingAlacRef.current = false;
+        alacAbortControllerRef.current = null;
+        alacFullDurationRef.current = null;
+
+        if (outcome.kind === 'decoded') {
+          knownAlacTrackIdsRef.current.add(track.id);
+          const audio = audioRef.current;
+          const oldPartialUrl = activePartialBlobUrlRef.current;
+          activePartialBlobUrlRef.current = null;
+
+          const upgradeResumeAt =
+            pendingSeekOnLoadedRef.current ??
+            (oldPartialUrl && audio
+              ? audio.ended
+                ? Math.max(0, (audio.duration || lastGoodTimeRef.current) - 0.05)
+                : audio.currentTime > 0.1
+                  ? audio.currentTime
+                  : resumeAt
+              : resumeAt);
+
+          if (wantPlayingRef.current) {
+            executePlay(track, {
+              forceReload: true,
+              overrideUrl: outcome.entry.blobUrl,
+              resumeAt: upgradeResumeAt,
+              isDecodedAlac: true,
+              keepAlacDecodeAlive: true,
+              silentUpgrade: Boolean(oldPartialUrl && !audio?.ended),
+            });
+          } else if (audio && oldPartialUrl) {
+            audio.dataset.trackId = track.id;
+            if (upgradeResumeAt && upgradeResumeAt > 0.5) {
+              pendingSeekOnLoadedRef.current = upgradeResumeAt;
+            }
+            audio.src = outcome.entry.blobUrl;
+            audio.load();
+          }
+
+          if (oldPartialUrl) {
+            window.setTimeout(() => revokePartialBlobUrl(oldPartialUrl), 500);
+          }
+          return;
+        }
+
+        revokePartialBlobUrl();
+
+        if (outcome.kind === 'aborted' || !wantPlayingRef.current) {
+          return;
+        }
+
+        // If this `.m4a` is standard AAC rather than ALAC, play it natively via <audio> immediately!
+        if (outcome.kind === 'not-alac') {
+          knownNativeM4aTrackIdsRef.current.add(track.id);
+          executePlay(track, {
+            forceReload: true,
+            overrideUrl: track.streamUrl,
+            resumeAt,
+          });
+          return;
+        }
+
+        wantPlayingRef.current = false;
+        isSwitchingTrackRef.current = false;
+        clearRecoveryTimers();
+        setIsBuffering(false);
+        setIsPlaying(false);
+        setAudioError(
+          'Unable to decode this Apple Lossless track. Click Retry to try again.'
+        );
+      });
+    };
+  }, [abortAlacDecode, clearRecoveryTimers, executePlay, revokePartialBlobUrl, setBufferingDeferred]);
+
+  // Automatic stall & error recovery: decodes ALAC (.m4a) via WebAssembly on Chrome/Edge/Firefox,
+  // and retries transient network interruptions cleanly before showing an error state.
   useEffect(() => {
     triggerRecoveryRef.current = (reason) => {
       const track = activeTrackRef.current;
       const audio = audioRef.current;
-      if (!track || !audio || !wantPlayingRef.current) return;
+      if (!track || !audio || !wantPlayingRef.current || isDecodingAlacRef.current) return;
+
+      const errCode = audio.error?.code;
+      const isCodecUnsupported =
+        errCode === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ||
+        errCode === MediaError.MEDIA_ERR_DECODE;
+
+      if (
+        reason === 'error' &&
+        isM4aOrAlacPath(track.fileName) &&
+        !browserSupportsNativeAlac() &&
+        !audio.src.startsWith('blob:') &&
+        alacAttemptedTrackIdRef.current !== track.id
+      ) {
+        const resumeAt = Math.max(audio.currentTime || 0, lastGoodTimeRef.current || 0);
+        startAlacDecodeRef.current?.(track, resumeAt);
+        return;
+      }
+
+      if (reason === 'error' && isCodecUnsupported && audio.src.startsWith('blob:')) {
+        wantPlayingRef.current = false;
+        isSwitchingTrackRef.current = false;
+        clearRecoveryTimers();
+        setIsBuffering(false);
+        setIsPlaying(false);
+        setAudioError("This audio format isn't supported by your browser.");
+        return;
+      }
 
       // On first stall where media already has data, try a gentle play() nudge first
       if (reason === 'stall' && retryCountRef.current === 0 && audio.readyState >= 2) {
@@ -366,7 +639,9 @@ export function MusicPlayerApp({
         setIsBuffering(false);
         setIsPlaying(false);
         setAudioError(
-          'Audio stream connection was interrupted. Click Retry to resume playback.'
+          isCodecUnsupported
+            ? "This audio format isn't supported by your browser."
+            : 'Audio stream connection was interrupted. Click Retry to resume playback.'
         );
         return;
       }
@@ -552,17 +827,22 @@ export function MusicPlayerApp({
       isSwitchingTrackRef.current = false;
       playTokenRef.current += 1;
       clearRecoveryTimers();
+      abortAlacDecode();
       audio.pause();
       setIsPlaying(false);
       setIsBuffering(false);
       return;
     }
 
-    startAudioForTrack(currentTrack);
-  }, [clearRecoveryTimers, currentTrack, isPlaying, startAudioForTrack]);
+    executePlay(currentTrack, {
+      resumeAt: lastGoodTimeRef.current > 0.5 ? lastGoodTimeRef.current : null,
+    });
+  }, [abortAlacDecode, clearRecoveryTimers, currentTrack, executePlay, isPlaying]);
 
   const handleRetryTrack = useCallback(() => {
     if (!currentTrack) return;
+    alacAttemptedTrackIdRef.current = null;
+    evictCachedAlacEntry(currentTrack.id);
     executePlay(currentTrack, {
       forceReload: true,
       resumeAt: lastGoodTimeRef.current,
@@ -638,9 +918,8 @@ export function MusicPlayerApp({
       const audio = audioRef.current;
       if (!audio) return;
       const maxDuration =
-        Number.isFinite(audio.duration) && audio.duration > 0
-          ? audio.duration
-          : duration;
+        alacFullDurationRef.current ??
+        (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration);
       const clamped = Math.max(
         0,
         Number.isFinite(maxDuration) && maxDuration > 0
@@ -655,8 +934,17 @@ export function MusicPlayerApp({
       lastGoodTimeRef.current = clamped;
       setCurrentTime(clamped);
 
-      if (audio.readyState < 1) {
+      const isBeyondPartialAlac =
+        isDecodingAlacRef.current &&
+        activePartialBlobUrlRef.current !== null &&
+        Number.isFinite(audio.duration) &&
+        clamped > Math.max(0, audio.duration - 0.5);
+
+      if (audio.readyState < 1 || isBeyondPartialAlac) {
         pendingSeekOnLoadedRef.current = clamped;
+        if (isBeyondPartialAlac && wantPlayingRef.current) {
+          setBufferingDeferred(true);
+        }
         return;
       }
 
@@ -680,9 +968,10 @@ export function MusicPlayerApp({
           ? pendingSeekTargetRef.current
           : audio.currentTime || currentTime;
       const max =
-        Number.isFinite(audio.duration) && audio.duration > 0
+        alacFullDurationRef.current ??
+        (Number.isFinite(audio.duration) && audio.duration > 0
           ? audio.duration
-          : base + Math.max(0, deltaSeconds);
+          : base + Math.max(0, deltaSeconds));
       const target = Math.max(0, Math.min(max, base + deltaSeconds));
 
       pendingSeekTargetRef.current = target;
@@ -698,8 +987,17 @@ export function MusicPlayerApp({
         pendingSeekTargetRef.current = null;
         seekDebounceTimerRef.current = null;
         if (finalTarget !== null && audioRef.current) {
-          if (audioRef.current.readyState < 1) {
+          const isBeyondPartialAlac =
+            isDecodingAlacRef.current &&
+            activePartialBlobUrlRef.current !== null &&
+            Number.isFinite(audioRef.current.duration) &&
+            finalTarget > Math.max(0, audioRef.current.duration - 0.5);
+
+          if (audioRef.current.readyState < 1 || isBeyondPartialAlac) {
             pendingSeekOnLoadedRef.current = finalTarget;
+            if (isBeyondPartialAlac && wantPlayingRef.current) {
+              setBufferingDeferred(true);
+            }
           } else {
             audioRef.current.currentTime = finalTarget;
             if (wantPlayingRef.current) {
@@ -923,6 +1221,7 @@ export function MusicPlayerApp({
       {/* Direct Hugging Face CDN Audio Engine with Stall Watchdog & Auto-Recovery */}
       <audio
         ref={audioRef}
+        crossOrigin="anonymous"
         preload="auto"
         onTimeUpdate={(e) => {
           const audio = e.currentTarget;
@@ -943,9 +1242,20 @@ export function MusicPlayerApp({
         onProgress={(e) => updateBufferedProgress(e.currentTarget)}
         onLoadedMetadata={(e) => {
           const audio = e.currentTarget;
-          setDuration(audio.duration || 0);
+          const resolvedDuration = alacFullDurationRef.current ?? (audio.duration || 0);
+          setDuration(resolvedDuration);
           updateBufferedProgress(audio);
           if (pendingSeekOnLoadedRef.current !== null) {
+            const isPartialAlac =
+              isDecodingAlacRef.current && activePartialBlobUrlRef.current !== null;
+            if (
+              isPartialAlac &&
+              Number.isFinite(audio.duration) &&
+              pendingSeekOnLoadedRef.current > Math.max(0, audio.duration - 0.5)
+            ) {
+              // Keep pendingSeekOnLoadedRef intact until the full ALAC WAV replaces the partial blob.
+              return;
+            }
             const target = Math.min(
               pendingSeekOnLoadedRef.current,
               Number.isFinite(audio.duration) && audio.duration > 0
@@ -955,6 +1265,9 @@ export function MusicPlayerApp({
             pendingSeekOnLoadedRef.current = null;
             audio.currentTime = target;
             setCurrentTime(target);
+            if (wantPlayingRef.current && audio.paused) {
+              audio.play().catch(() => {});
+            }
           }
         }}
         onLoadedData={(e) => {
@@ -1023,7 +1336,18 @@ export function MusicPlayerApp({
           setIsPlaying(false);
           setIsBuffering(false);
         }}
-        onEnded={() => {
+        onEnded={(e) => {
+          if (isDecodingAlacRef.current && activePartialBlobUrlRef.current) {
+            // Reached the end of the temporary partial ALAC chunk while remaining Range chunks finish downloading.
+            wantPlayingRef.current = true;
+            setIsPlaying(true);
+            pendingSeekOnLoadedRef.current = Math.max(
+              0,
+              (e.currentTarget.duration || lastGoodTimeRef.current) - 0.05
+            );
+            setBufferingDeferred(true);
+            return;
+          }
           clearRecoveryTimers();
           handleNext(true);
         }}
@@ -1148,6 +1472,7 @@ export function MusicPlayerApp({
               currentTime={currentTime}
               bufferedTime={bufferedTime}
               duration={duration}
+              analyser={analyserNode}
               onSeek={handleSeek}
               onTogglePlay={handleTogglePlay}
               onPlayNext={() => handleNext(false)}

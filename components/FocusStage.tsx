@@ -6,6 +6,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import type { Track } from '@/lib/music';
 import { formatTime } from '@/lib/music';
 import { AlbumArt } from './AlbumArt';
+import { AudioWaveVisualizer } from './AudioWaveVisualizer';
 import { EqualizerBars } from './EqualizerBars';
 import { VinylDisc } from './VinylDisc';
 
@@ -18,6 +19,7 @@ interface FocusStageProps {
   currentTime: number;
   bufferedTime: number;
   duration: number;
+  analyser: AnalyserNode | null;
   onSeek: (time: number) => void;
   onTogglePlay: () => void;
   onPlayNext: () => void;
@@ -33,6 +35,7 @@ export function FocusStage({
   currentTime,
   bufferedTime,
   duration,
+  analyser,
   onSeek,
   onTogglePlay,
   onPlayNext,
@@ -138,8 +141,15 @@ export function FocusStage({
           </motion.div>
         </AnimatePresence>
 
+        {/* Real-time AudioContext frequency-responsive acoustic wave visualizer */}
+        <AudioWaveVisualizer
+          analyser={analyser}
+          coverKey={track.coverKey}
+          isPlaying={isPlaying && !isBuffering}
+        />
+
         {/* Zero-Lag Spotify-style Scrubber (commits seek on release, shows buffered track) */}
-        <div className="mt-6 w-full">
+        <div className="mt-3 w-full">
           <div className="relative flex items-center">
             <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-full bg-white/[0.1]">
               {/* Buffered bar */}
