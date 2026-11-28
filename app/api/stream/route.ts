@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { MUSIC_API_BASE } from '@/lib/music';
+import { buildStreamUrl } from '@/lib/music';
 import { capByteRange, isValidMusicPath, parseByteRange } from '@/lib/stream-cache';
 
 export const dynamic = 'force-dynamic';
@@ -26,7 +26,7 @@ const headMetaCache = globalForMeta.__waveHeadMetaCache ?? new Map<string, Track
 globalForMeta.__waveHeadMetaCache = headMetaCache;
 
 function buildUpstreamUrl(path: string): string {
-  return `${MUSIC_API_BASE}/api/stream?path=${encodeURIComponent(path)}`;
+  return buildStreamUrl(path);
 }
 
 async function resolveTrackMeta(

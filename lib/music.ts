@@ -1,5 +1,9 @@
-export const MUSIC_API_BASE = 'https://silent-mud-157b.tamdayne2009.workers.dev';
-export const MUSIC_LIST_URL = `${MUSIC_API_BASE}/api/list`;
+export const HF_DATASET_REPO = 'tamdayne2009/my-music';
+export const HF_DATASET_REVISION = 'main';
+export const MUSIC_API_BASE = `https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/${HF_DATASET_REVISION}`;
+export const MUSIC_LIST_URL = `https://huggingface.co/api/datasets/${HF_DATASET_REPO}/tree/${HF_DATASET_REVISION}?recursive=true`;
+export const AUTO_SCAN_INTERVAL_MS = 60_000;
+export const FOCUS_RESCAN_COOLDOWN_MS = 5_000;
 
 export type CoverKey = 'midnight' | 'translucent' | 'symphony' | 'underwater';
 
@@ -10,6 +14,12 @@ export interface RawTrack {
   fileName: string;
   album: string;
   path: string;
+}
+
+export interface HfTreeEntry {
+  type: 'file' | 'directory' | string;
+  path: string;
+  size?: number;
 }
 
 export interface Track {
@@ -65,6 +75,43 @@ export function isPlayableTrack(raw: Partial<RawTrack> | null | undefined): raw 
   return AUDIO_EXTENSIONS.test(fileName);
 }
 
+export function hfEntryToRawTrack(entry: unknown): RawTrack | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const record = entry as Partial<HfTreeEntry & RawTrack>;
+
+  // Already a RawTrack object
+  if (typeof record.fileName === 'string' && typeof record.path === 'string') {
+    return isPlayableTrack(record) ? record : null;
+  }
+
+  // Hugging Face dataset tree entry ({ type: 'file', path: 'Folder/01 Song.flac' })
+  if (record.type !== 'file' || typeof record.path !== 'string') {
+    return null;
+  }
+
+  const cleanPath = record.path.replace(/^\/+/, '');
+  if (!cleanPath) return null;
+
+  const segments = cleanPath.split('/').filter(Boolean);
+  const fileName = segments[segments.length - 1] ?? '';
+  if (!fileName || fileName.startsWith('._') || fileName.startsWith('.')) {
+    return null;
+  }
+  if (!AUDIO_EXTENSIONS.test(fileName)) {
+    return null;
+  }
+
+  const album = segments.length > 1 ? segments[0] : 'Singles';
+  const name = fileName.replace(AUDIO_EXTENSIONS, '');
+
+  return {
+    name,
+    fileName,
+    album,
+    path: cleanPath,
+  };
+}
+
 function extractQuality(rawAlbum: string, fileName: string): string {
   const hiResMatch = rawAlbum.match(/\[?(FLAC)\s*(\d+kHz)\s*[／/ ]+\s*(\d+bit)\]?/i);
   if (hiResMatch) {
@@ -82,7 +129,7 @@ function extractReleaseYear(rawAlbum: string): string | null {
 
 function stripTrackNumber(rawName: string): { title: string; trackNumber: string | null } {
   const trimmed = decodeHtmlEntities(rawName).trim();
-  const match = trimmed.match(/^(\d{1,2})(?:\s*[-.]\s*|\s+)(.+)$/);
+  const match = trimmed.match(/^(?:\d{1,2}[.-])?(\d{1,2})(?:\s*[-.]\s*|\s+)(.+)$/);
   if (match && match[2].trim().length > 0) {
     return {
       trackNumber: match[1].padStart(2, '0'),
@@ -110,7 +157,7 @@ function parseAlbumAndArtist(rawAlbumDecoded: string): ParsedAlbumMeta {
     .replace(/\s*\[FLAC[^\]]*\]\s*$/i, '')
     .trim();
 
-  if (rawAlbumDecoded === 'Ngoài cùng' || cleaned === '') {
+  if (rawAlbumDecoded === 'Ngoài cùng' || rawAlbumDecoded === 'Singles' || cleaned === '') {
     return {
       artist: 'Selected Singles',
       album: 'Singles',
@@ -188,18 +235,34 @@ function parseAlbumAndArtist(rawAlbumDecoded: string): ParsedAlbumMeta {
     };
   }
 
+  const slug =
+    cleaned
+      .toLowerCase()
+      .replace(/[^a-z0-9\p{L}]+/gu, '-')
+      .replace(/^-+|-+$/g, '') || 'other';
+  const shortLabel = cleaned.length > 22 ? `${cleaned.slice(0, 20).trim()}…` : cleaned;
+
   return {
     artist: cleaned,
     album: cleaned,
-    collectionKey: 'other',
-    collectionLabel: 'Other',
+    collectionKey: `folder-${slug}`,
+    collectionLabel: shortLabel,
     coverKey: 'symphony',
     ambientGlow: 'rgba(228, 178, 102, 0.24)',
   };
 }
 
+export function encodePathSegments(rawPath: string): string {
+  return rawPath
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
 export function buildStreamUrl(path: string): string {
-  return `${MUSIC_API_BASE}/api/stream?path=${encodeURIComponent(path)}`;
+  return `${MUSIC_API_BASE}/${encodePathSegments(path)}`;
 }
 
 export function buildFallbackStreamUrl(path: string): string {
@@ -211,15 +274,17 @@ export function buildWarmUrl(path: string): string {
 }
 
 export function parseTrackMetadata(raw: RawTrack, index: number): Track {
-  const decodedName = decodeHtmlEntities(raw.name);
-  const decodedAlbum = decodeHtmlEntities(raw.album);
-  const decodedFileName = decodeHtmlEntities(raw.fileName);
+  // Normalize display strings to NFC (macOS uploads to HF often use NFD decomposed kana),
+  // while keeping `raw.path` untouched byte-for-byte for exact CDN URL resolution.
+  const decodedName = decodeHtmlEntities(raw.name).normalize('NFC');
+  const decodedAlbum = decodeHtmlEntities(raw.album).normalize('NFC');
+  const decodedFileName = decodeHtmlEntities(raw.fileName).normalize('NFC');
 
   const { title, trackNumber } = stripTrackNumber(decodedName);
   const albumMeta = parseAlbumAndArtist(decodedAlbum);
 
   return {
-    id: `track-${index}-${raw.path}`,
+    id: raw.path,
     title,
     artist: albumMeta.artist,
     album: albumMeta.album,
@@ -244,7 +309,14 @@ export function normalizeTracks(rawList: unknown): Track[] {
   if (!Array.isArray(rawList)) {
     return [];
   }
-  return rawList.filter(isPlayableTrack).map((item, idx) => parseTrackMetadata(item, idx));
+  const playable: RawTrack[] = [];
+  for (const item of rawList) {
+    const converted = hfEntryToRawTrack(item);
+    if (converted) {
+      playable.push(converted);
+    }
+  }
+  return playable.map((item, idx) => parseTrackMetadata(item, idx));
 }
 
 export function normalizeSearchText(input: string): string {
@@ -453,4 +525,133 @@ export function getTrackRowIconState(
   if (isActive) return 'selected-paused';
   return 'idle';
 }
+
+export function parseNextLinkHeader(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>\s*;\s*rel=["']?next["']?/i);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  return null;
+}
+
+export function buildLiveCatalogUrl(baseUrl: string = MUSIC_LIST_URL, bustCache = false): string {
+  if (!bustCache) return baseUrl;
+  const separator = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${separator}_t=${Date.now()}`;
+}
+
+export async function fetchLiveMusicCatalog(options?: {
+  signal?: AbortSignal;
+  bustCache?: boolean;
+  cacheMode?: RequestCache;
+  maxPages?: number;
+}): Promise<Track[]> {
+  const maxPages = options?.maxPages ?? 20;
+  const allEntries: unknown[] = [];
+  let nextUrl: string | null = buildLiveCatalogUrl(
+    MUSIC_LIST_URL,
+    options?.bustCache ?? false
+  );
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < maxPages) {
+    pageCount += 1;
+    const fetchInit: RequestInit = {
+      headers: { Accept: 'application/json' },
+      signal: options?.signal,
+    };
+    if (options?.cacheMode) {
+      fetchInit.cache = options.cacheMode;
+    }
+
+    const res = await fetch(nextUrl, fetchInit);
+    if (!res.ok) {
+      throw new Error(`Unable to load tracks (HTTP ${res.status}).`);
+    }
+
+    const pageData = await res.json();
+    if (Array.isArray(pageData)) {
+      allEntries.push(...pageData);
+    }
+
+    const nextLink = parseNextLinkHeader(res.headers.get('Link'));
+    nextUrl = nextLink ? buildLiveCatalogUrl(nextLink, options?.bustCache ?? false) : null;
+  }
+
+  return normalizeTracks(allEntries);
+}
+
+export interface CatalogReconcileResult {
+  tracks: Track[];
+  currentIndex: number;
+  shuffleOrder: number[] | null;
+  addedCount: number;
+  removedCount: number;
+  hasChanges: boolean;
+}
+
+export function reconcileTrackCatalog(
+  prevTracks: Track[],
+  nextTracks: Track[],
+  currentTrackPath: string | null,
+  isShuffle: boolean,
+  prevShuffleOrder: number[] | null,
+  rng: () => number = Math.random
+): CatalogReconcileResult {
+  const prevPaths = new Set(prevTracks.map((t) => t.path));
+  const nextPaths = new Set(nextTracks.map((t) => t.path));
+
+  let addedCount = 0;
+  for (const path of nextPaths) {
+    if (!prevPaths.has(path)) addedCount += 1;
+  }
+
+  let removedCount = 0;
+  for (const path of prevPaths) {
+    if (!nextPaths.has(path)) removedCount += 1;
+  }
+
+  const orderChanged =
+    prevTracks.length !== nextTracks.length ||
+    prevTracks.some((track, idx) => track.path !== nextTracks[idx]?.path);
+
+  const hasChanges = addedCount > 0 || removedCount > 0 || orderChanged;
+
+  let nextCurrentIndex = -1;
+  if (nextTracks.length > 0) {
+    if (currentTrackPath) {
+      const matched = nextTracks.findIndex((t) => t.path === currentTrackPath);
+      nextCurrentIndex = matched !== -1 ? matched : 0;
+    } else {
+      nextCurrentIndex = 0;
+    }
+  }
+
+  let nextShuffleOrder: number[] | null = prevShuffleOrder;
+  if (isShuffle) {
+    if (nextTracks.length === 0) {
+      nextShuffleOrder = [];
+    } else if (!hasChanges && prevShuffleOrder && prevShuffleOrder.length === nextTracks.length) {
+      nextShuffleOrder = prevShuffleOrder;
+    } else {
+      nextShuffleOrder = createShuffleOrder(nextTracks.length, nextCurrentIndex, rng);
+    }
+  } else {
+    nextShuffleOrder = null;
+  }
+
+  return {
+    tracks: hasChanges ? nextTracks : prevTracks,
+    currentIndex: nextCurrentIndex,
+    shuffleOrder: nextShuffleOrder,
+    addedCount,
+    removedCount,
+    hasChanges,
+  };
+}
+
 

@@ -1,7 +1,7 @@
 'use client';
 
 import { useRef, type RefObject } from 'react';
-import { Pause, Play, RotateCcw, Search, SearchX, Shuffle, X } from 'lucide-react';
+import { Pause, Play, RefreshCw, RotateCcw, Search, SearchX, Shuffle, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
   getTrackRowIconState,
@@ -20,12 +20,14 @@ interface TrackListProps {
   selectedCollection: string;
   searchQuery: string;
   searchInputRef: RefObject<HTMLInputElement | null>;
+  isRefreshing: boolean;
   onSearchChange: (value: string) => void;
   onSelectCollection: (key: string) => void;
   onSelectTrack: (track: Track) => void;
   onWarmTrack: (track: Track) => void;
   onPlayAll: () => void;
   onShuffleAll: () => void;
+  onRefreshLibrary: () => void;
   onClearFilters: () => void;
 }
 
@@ -38,12 +40,14 @@ export function TrackList({
   selectedCollection,
   searchQuery,
   searchInputRef,
+  isRefreshing,
   onSearchChange,
   onSelectCollection,
   onSelectTrack,
   onWarmTrack,
   onPlayAll,
   onShuffleAll,
+  onRefreshLibrary,
   onClearFilters,
 }: TrackListProps) {
   const isFiltered = searchQuery.trim().length > 0 || selectedCollection !== 'all';
@@ -108,6 +112,19 @@ export function TrackList({
           >
             <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Shuffle</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRefreshLibrary}
+            disabled={isRefreshing}
+            aria-label="Scan library for new tracks"
+            title="Scan for new tracks"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.11] bg-white/[0.05] text-zinc-200 backdrop-blur-xl transition-colors duration-150 hover:bg-white/[0.1] hover:text-white active:scale-[0.96] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300 shrink-0"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-amber-300' : ''}`}
+              aria-hidden="true"
+            />
           </button>
         </div>
       </div>

@@ -4,15 +4,17 @@ import { AlertCircle, RefreshCw } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AUTO_SCAN_INTERVAL_MS,
   createShuffleOrder,
   cycleRepeatMode,
+  fetchLiveMusicCatalog,
   filterTracks,
+  FOCUS_RESCAN_COOLDOWN_MS,
   getCollectionFilters,
   getNextTrackIndex,
   getPrevTrackIndex,
   getUpcomingQueue,
-  MUSIC_LIST_URL,
-  normalizeTracks,
+  reconcileTrackCatalog,
   type RepeatMode,
   type Track,
 } from '@/lib/music';
@@ -87,6 +89,11 @@ export function MusicPlayerApp({
   const pendingSeekTargetRef = useRef<number | null>(null);
   const pendingSeekOnLoadedRef = useRef<number | null>(null);
   const activeTrackRef = useRef<Track | null>(null);
+  const tracksRef = useRef<Track[]>(initialTracks);
+  const isShuffleRef = useRef(false);
+  const shuffleOrderRef = useRef<number[] | null>(null);
+  const syncInFlightRef = useRef(false);
+  const lastSyncTimestampRef = useRef(0);
 
   const currentTrack =
     currentIndex >= 0 && currentIndex < tracks.length ? tracks[currentIndex] : null;
@@ -94,6 +101,18 @@ export function MusicPlayerApp({
   useEffect(() => {
     activeTrackRef.current = currentTrack;
   }, [currentTrack]);
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    isShuffleRef.current = isShuffle;
+  }, [isShuffle]);
+
+  useEffect(() => {
+    shuffleOrderRef.current = shuffleOrder;
+  }, [shuffleOrder]);
 
   const collections = useMemo(() => getCollectionFilters(tracks), [tracks]);
   const filteredTracks = useMemo(
@@ -385,62 +404,111 @@ export function MusicPlayerApp({
     [executePlay]
   );
 
+  const syncLibraryFromRemote = useCallback(
+    async (options: { manual?: boolean; signal?: AbortSignal } = {}) => {
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+
+      try {
+        const fetched = await fetchLiveMusicCatalog({
+          bustCache: true,
+          cacheMode: 'no-store',
+          signal: options.signal,
+        });
+        if (options.signal?.aborted) return;
+
+        lastSyncTimestampRef.current = Date.now();
+        const prevTracks = tracksRef.current;
+        const activePath = activeTrackRef.current?.path ?? null;
+
+        const reconciled = reconcileTrackCatalog(
+          prevTracks,
+          fetched,
+          activePath,
+          isShuffleRef.current,
+          shuffleOrderRef.current
+        );
+
+        setLoadError(null);
+
+        if (reconciled.hasChanges) {
+          setTracks(reconciled.tracks);
+          setCurrentIndex(reconciled.currentIndex);
+          setShuffleOrder(reconciled.shuffleOrder);
+
+          if (prevTracks.length > 0) {
+            if (reconciled.addedCount > 0 && reconciled.removedCount === 0) {
+              const plural = reconciled.addedCount === 1 ? 'track' : 'tracks';
+              showHud(`+${reconciled.addedCount} new ${plural} synced`);
+            } else if (reconciled.addedCount > 0 || reconciled.removedCount > 0) {
+              showHud(`Library updated · ${reconciled.tracks.length} tracks`);
+            }
+          } else if (options.manual) {
+            showHud(`Loaded ${reconciled.tracks.length} tracks`);
+          }
+        } else if (options.manual) {
+          showHud(`Library up to date · ${reconciled.tracks.length} tracks`);
+        }
+      } catch (err) {
+        if (options.signal?.aborted) return;
+        if (options.manual || tracksRef.current.length === 0) {
+          setLoadError(
+            err instanceof Error ? err.message : 'Unable to reach the music server.'
+          );
+        }
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [showHud]
+  );
+
   const handleRefreshLibrary = useCallback(async () => {
+    if (syncInFlightRef.current) return;
     setIsRefreshing(true);
     setLoadError(null);
     try {
-      const res = await fetch(MUSIC_LIST_URL, {
-        cache: 'no-store',
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) {
-        throw new Error(`Unable to load tracks (HTTP ${res.status}).`);
-      }
-      const raw = await res.json();
-      const normalized = normalizeTracks(raw);
-      setTracks(normalized);
-      if (normalized.length > 0 && currentIndex === -1) {
-        setCurrentIndex(0);
-      }
-      showHud(`Loaded ${normalized.length} tracks`);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to load tracks.');
+      await syncLibraryFromRemote({ manual: true });
     } finally {
       setIsRefreshing(false);
     }
-  }, [currentIndex, showHud]);
+  }, [syncLibraryFromRemote]);
 
-  // Keep static GitHub Pages deployments synchronized with the latest Koofr tracklist
+  // Automatic live Hugging Face scanner:
+  // 1) Immediately syncs on mount (crucial for static GitHub Pages builds)
+  // 2) Polls every 60s while the tab is visible
+  // 3) Re-scans immediately when returning to the tab or regaining internet
   useEffect(() => {
-    const shouldClientSync =
-      initialTracks.length === 0 || process.env.NEXT_PUBLIC_STATIC_EXPORT === 'true';
-    if (!shouldClientSync) return;
+    const controller = new AbortController();
+    const initialTimerId = window.setTimeout(() => {
+      void syncLibraryFromRemote({ signal: controller.signal });
+    }, 0);
 
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch(MUSIC_LIST_URL, {
-          cache: 'no-store',
-          headers: { Accept: 'application/json' },
-        });
-        if (!res.ok || cancelled) return;
-        const raw = await res.json();
-        const normalized = normalizeTracks(raw);
-        if (cancelled || normalized.length === 0) return;
-        setTracks(normalized);
-        setLoadError(null);
-        setCurrentIndex((prev) => (prev === -1 ? 0 : Math.min(prev, normalized.length - 1)));
-      } catch {
-        if (!cancelled && initialTracks.length === 0) {
-          setLoadError('Unable to reach the music server. Please try again.');
-        }
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncLibraryFromRemote({ signal: controller.signal });
       }
-    })();
+    }, AUTO_SCAN_INTERVAL_MS);
+
+    const triggerCooldownSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastSyncTimestampRef.current < FOCUS_RESCAN_COOLDOWN_MS) return;
+      void syncLibraryFromRemote({ signal: controller.signal });
+    };
+
+    window.addEventListener('focus', triggerCooldownSync);
+    window.addEventListener('online', triggerCooldownSync);
+    document.addEventListener('visibilitychange', triggerCooldownSync);
 
     return () => {
-      cancelled = true;
+      controller.abort();
+      window.clearTimeout(initialTimerId);
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', triggerCooldownSync);
+      window.removeEventListener('online', triggerCooldownSync);
+      document.removeEventListener('visibilitychange', triggerCooldownSync);
     };
-  }, [initialTracks.length]);
+  }, [syncLibraryFromRemote]);
 
   const recordHistory = useCallback((prevTrack: Track | null) => {
     if (!prevTrack) return;
@@ -852,10 +920,10 @@ export function MusicPlayerApp({
 
   return (
     <div className="relative min-h-screen w-full overflow-x-clip bg-[#060609] text-zinc-100">
-      {/* Direct Cloudflare Edge Audio Engine with Stall Watchdog & Auto-Recovery */}
+      {/* Direct Hugging Face CDN Audio Engine with Stall Watchdog & Auto-Recovery */}
       <audio
         ref={audioRef}
-        preload="metadata"
+        preload="auto"
         onTimeUpdate={(e) => {
           const audio = e.currentTarget;
           const t = audio.currentTime;
@@ -1048,12 +1116,14 @@ export function MusicPlayerApp({
               selectedCollection={selectedCollection}
               searchQuery={searchQuery}
               searchInputRef={searchInputRef}
+              isRefreshing={isRefreshing}
               onSearchChange={setSearchQuery}
               onSelectCollection={setSelectedCollection}
               onSelectTrack={handleSelectTrack}
               onWarmTrack={warmTrack}
               onPlayAll={handlePlayAll}
               onShuffleAll={handleShuffleAll}
+              onRefreshLibrary={handleRefreshLibrary}
               onClearFilters={() => {
                 setSearchQuery('');
                 setSelectedCollection('all');

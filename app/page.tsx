@@ -1,5 +1,5 @@
 import { MusicPlayerApp } from '@/components/MusicPlayerApp';
-import { MUSIC_LIST_URL, normalizeTracks, type Track } from '@/lib/music';
+import { fetchLiveMusicCatalog, type Track } from '@/lib/music';
 
 const isStaticExport = process.env.GITHUB_PAGES === 'true';
 
@@ -11,30 +11,21 @@ async function fetchInitialTracks(): Promise<{
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
 
-    const res = await fetch(MUSIC_LIST_URL, {
-      ...(isStaticExport ? {} : { cache: 'no-store' as const }),
+    const tracks = await fetchLiveMusicCatalog({
       signal: controller.signal,
-      headers: { Accept: 'application/json' },
+      cacheMode: isStaticExport ? undefined : 'no-store',
     });
 
     clearTimeout(timer);
-
-    if (!res.ok) {
-      return {
-        tracks: [],
-        error: `Unable to load music catalog (HTTP ${res.status}).`,
-      };
-    }
-
-    const raw = await res.json();
-    const tracks = normalizeTracks(raw);
     return { tracks, error: null };
-  } catch {
+  } catch (err) {
     return {
       tracks: [],
       error: isStaticExport
         ? null
-        : 'Unable to reach the music server. Please try again.',
+        : err instanceof Error
+          ? err.message
+          : 'Unable to reach the music server. Please try again.',
     };
   }
 }

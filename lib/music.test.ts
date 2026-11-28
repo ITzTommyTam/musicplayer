@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFallbackStreamUrl,
+  buildLiveCatalogUrl,
   buildStreamUrl,
   buildWarmUrl,
   createShuffleOrder,
@@ -16,6 +17,8 @@ import {
   getUpcomingQueue,
   isPlayableTrack,
   normalizeTracks,
+  parseNextLinkHeader,
+  reconcileTrackCatalog,
   type RawTrack,
 } from './music';
 import {
@@ -78,13 +81,57 @@ test('filters out macOS AppleDouble files and non-audio entries', () => {
   assert.equal(normalizeTracks(SAMPLE_RAW).length, 5);
 });
 
-test('parses English metadata, HTML entities, quality, and direct Worker + fallback URLs', () => {
+test('parses Hugging Face dataset tree entries, preserves NFD CDN URLs, and normalizes NFC display text', () => {
+  const nfdIdol = 'アイト\u3099ル'; // macOS NFD decomposed kana
+  const hfEntries = [
+    { type: 'directory', path: 'MS21-F' },
+    { type: 'file', path: '.gitattributes', size: 1500 },
+    { type: 'file', path: 'MS21-F/Cover.jpg', size: 1000000 },
+    { type: 'file', path: 'MS21-F/01 舞台.flac', size: 103719864 },
+    {
+      type: 'file',
+      path: `[2023.04.12]TVアニメ『【推しの子】』OP「${nfdIdol}」／YOASOBI[FLAC 96kHz 24bit]/01. ${nfdIdol}.flac`,
+      size: 94347713,
+    },
+    {
+      type: 'file',
+      path: '[Underwater] ryo - Hatsune Miku - supercell [FLAC & Scans]/06. ワールト\u3099イス\u3099マイン.flac',
+      size: 30900000,
+    },
+    {
+      type: 'file',
+      path: '[Underwater] ryo - Hatsune Miku - supercell [FLAC & Scans]/Scans/cover.jpg',
+      size: 3300000,
+    },
+  ];
+
+  const tracks = normalizeTracks(hfEntries);
+  assert.equal(tracks.length, 3);
+  assert.equal(tracks[0].title, '舞台');
+  assert.equal(tracks[0].artist, 'Hatsune Miku Symphony');
+  assert.equal(
+    tracks[0].streamUrl,
+    'https://huggingface.co/datasets/tamdayne2009/my-music/resolve/main/MS21-F/01%20%E8%88%9E%E5%8F%B0.flac'
+  );
+  // Display title is NFC normalized while raw path keeps exact NFD bytes for CDN URL
+  assert.equal(tracks[1].title, 'アイドル');
+  assert.equal(tracks[1].artist, 'YOASOBI');
+  assert.equal(tracks[1].quality, 'FLAC · 96kHz / 24bit');
+  assert.ok(tracks[1].path.includes(nfdIdol));
+  assert.equal(tracks[2].artist, 'ryo (supercell) · Hatsune Miku');
+  assert.equal(tracks[2].title, 'ワールドイズマイン');
+});
+
+test('parses English metadata, HTML entities, quality, and direct HF + fallback URLs', () => {
   assert.equal(decodeHtmlEntities('FLAC &amp; Scans'), 'FLAC & Scans');
   const tracks = normalizeTracks(SAMPLE_RAW);
   assert.equal(tracks[0].title, 'STAY');
   assert.equal(tracks[0].artist, 'Selected Singles');
   assert.equal(tracks[0].streamUrl, buildStreamUrl('/dav/Koofr/01 - STAY.flac'));
-  assert.match(tracks[0].streamUrl, /^https:\/\/silent-mud-157b\.tamdayne2009\.workers\.dev\/api\/stream\?path=/);
+  assert.match(
+    tracks[0].streamUrl,
+    /^https:\/\/huggingface\.co\/datasets\/tamdayne2009\/my-music\/resolve\/main\//
+  );
   assert.equal(tracks[0].fallbackStreamUrl, buildFallbackStreamUrl('/dav/Koofr/01 - STAY.flac'));
   assert.equal(tracks[0].warmUrl, buildWarmUrl('/dav/Koofr/01 - STAY.flac'));
   assert.equal(tracks[1].artist, 'YOASOBI');
@@ -216,3 +263,70 @@ test('capped byte ranges and progressive buffer cache enforce safe chunk sizes',
   assert.equal(cache.get('track1'), undefined);
   assert.equal(cache.get('track2')?.bufferedBytes, 8);
 });
+
+test('auto-scan pagination parser and live catalog reconciliation preserve active playback across updates', () => {
+  assert.equal(
+    parseNextLinkHeader(
+      '<https://huggingface.co/api/datasets/tamdayne2009/my-music/tree/main?recursive=true&cursor=abc>; rel="next", <https://huggingface.co/last>; rel="last"'
+    ),
+    'https://huggingface.co/api/datasets/tamdayne2009/my-music/tree/main?recursive=true&cursor=abc'
+  );
+  assert.equal(parseNextLinkHeader('<https://huggingface.co/prev>; rel="prev"'), null);
+  assert.match(buildLiveCatalogUrl('https://huggingface.co/api/tree?recursive=true', true), /&_t=\d+$/);
+
+  const initial = normalizeTracks([
+    { type: 'file', path: 'Disc 1/1.01 Future Overture.flac' },
+    { type: 'file', path: 'MS21-F/01 舞台.flac' },
+    { type: 'file', path: 'MS21-F/02 メルト.flac' },
+  ]);
+
+  // Disc-prefixed track numbers stripped cleanly & custom folders get their own collection tab
+  assert.equal(initial[0].title, 'Future Overture');
+  assert.equal(initial[0].trackNumber, '01');
+  assert.equal(initial[0].collectionLabel, 'Disc 1');
+
+  // Stable path-based IDs
+  assert.equal(initial[1].id, 'MS21-F/01 舞台.flac');
+
+  // Unchanged scan -> no state churn
+  const unchanged = reconcileTrackCatalog(initial, initial, initial[2].path, false, null);
+  assert.equal(unchanged.hasChanges, false);
+  assert.equal(unchanged.addedCount, 0);
+  assert.equal(unchanged.currentIndex, 2);
+
+  // New track uploaded at the start of the repo -> active track index shifts cleanly from 2 to 3
+  const updated = normalizeTracks([
+    { type: 'file', path: 'AAA New Single/01 New Song.flac' },
+    { type: 'file', path: 'Disc 1/1.01 Future Overture.flac' },
+    { type: 'file', path: 'MS21-F/01 舞台.flac' },
+    { type: 'file', path: 'MS21-F/02 メルト.flac' },
+  ]);
+  const withAdded = reconcileTrackCatalog(
+    initial,
+    updated,
+    initial[2].path,
+    true,
+    [2, 0, 1],
+    () => 0.4
+  );
+  assert.equal(withAdded.hasChanges, true);
+  assert.equal(withAdded.addedCount, 1);
+  assert.equal(withAdded.removedCount, 0);
+  assert.equal(withAdded.currentIndex, 3);
+  assert.equal(withAdded.tracks[withAdded.currentIndex].path, 'MS21-F/02 メルト.flac');
+  assert.equal(withAdded.shuffleOrder?.[0], 3);
+  assert.equal(withAdded.shuffleOrder?.length, 4);
+
+  // Active track deleted -> safely falls back to index 0
+  const withRemoved = reconcileTrackCatalog(
+    updated,
+    updated.slice(0, 3),
+    'MS21-F/02 メルト.flac',
+    false,
+    null
+  );
+  assert.equal(withRemoved.hasChanges, true);
+  assert.equal(withRemoved.removedCount, 1);
+  assert.equal(withRemoved.currentIndex, 0);
+});
+

@@ -60,8 +60,11 @@ export function capByteRange(
 
 export function isValidMusicPath(path: string | null): path is string {
   if (!path || typeof path !== 'string') return false;
-  if (!path.startsWith('/dav/')) return false;
-  if (path.includes('..') || path.includes('\\')) return false;
+  const trimmed = path.trim();
+  if (trimmed.length === 0 || trimmed.length > 1024) return false;
+  if (trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false;
+  if (trimmed.startsWith('//')) return false;
   return true;
 }
 
